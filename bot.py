@@ -2178,8 +2178,9 @@ RASPAN_AI_TOOL = {
                         "source_file": {"type": ["string", "null"], "description": "Exact attachment file name that holds this notice text, or null if it is in the e-mail body"},
                         "text": {"type": "string", "description": "Full notice text copied VERBATIM from the source (English and Hebrew), coordinates exactly as written. Leave out letterhead and the address/phone footer."},
                         "doubts": {"type": ["string", "null"], "description": "Short note if something is contradictory or unclear (e.g. header date differs from text, number in subject differs from document). null if all is clear."},
+                        "cancellation_only": {"type": "boolean", "description": "true if this notice only cancels earlier notices and/or announces that a hazard was removed or no longer exists, with no ongoing hazard, restriction or work of its own."},
                     },
-                    "required": ["number", "year", "title", "start_date", "end_date", "open_ended", "is_correction", "source_file", "text", "doubts"],
+                    "required": ["number", "year", "title", "start_date", "end_date", "open_ended", "is_correction", "source_file", "text", "doubts", "cancellation_only"],
                 },
             },
             "cancels": {
@@ -2223,6 +2224,7 @@ Rules:
 - One e-mail can contain several notices (e.g. "Notice to mariner 49 & 50"). Return each separately with its own source_file.
 - Dates: the e-mail date given below is the date of sending, NOT a validity date. Use START/VALID/End fields and the text. If the text gives exact days (e.g. "on the 29 and 30 of November and 01 of December"), start/end follow them. If the header and the text disagree, take the later end date and write it in doubts.
 - open_ended: true for "until/till further notice/information" (any spelling), "End – Further Notice", permanent changes, new or removed buoys, depth changes, pipelines, or when the notice obviously has no end. If the end is simply not given and it is a temporary event, open_ended=false, end_date=null and write it in doubts.
+- cancellation_only: a notice like "NTM 027 cancelled, the submerged buoy was removed" is cancellation_only=true. A notice that issues a new hazard or work and also cancels an old one is false.
 - Cancellations: list every earlier NTM that this e-mail cancels, in English or Hebrew ("cancelled", "canceled", "cancel", "no longer valid", "withdrawn", "superseded", "מבוטלת", "בטלה"). A notice never cancels itself. Words like "exercise may be cancelled" are not cancellations.
 - maps: look at the images. If one shows a chart or map of the area, give its image_id and the box around the map (fractions 0..1 of image width/height, x0,y0 top-left, x1,y1 bottom-right), generous rather than tight, including the coordinate table next to it if it is part of the figure. Do not include signatures or letterhead. No map -> empty list.
 - text: copy verbatim, do not translate or summarise. For scanned documents, transcribe what you can read.
@@ -2556,7 +2558,7 @@ def ingest_result(db, uid, msg_id, subject, body, files, images, result, email_d
             "cancelled_by": None,
             "cancelled_on": None,
             "manual": None,
-            "cancellation_notice": kind == "cancellation_only",
+            "cancellation_notice": kind == "cancellation_only" or bool(n.get("cancellation_only")),
         }
 
         if existing and record_key == key:
@@ -2564,9 +2566,9 @@ def ingest_result(db, uid, msg_id, subject, body, files, images, result, email_d
             rec["manual"] = existing.get("manual")
             rec["cancelled_by"] = existing.get("cancelled_by")
             rec["cancelled_on"] = existing.get("cancelled_on")
-            if kind != "cancellation_only":
+            if not rec["cancellation_notice"]:
                 events.append(("updated", record_key))
-        elif kind != "cancellation_only":
+        elif not rec["cancellation_notice"]:
             events.append(("new", record_key))
 
         pend = db["pending_cancels"].pop(key, None)
@@ -3109,6 +3111,26 @@ def migrate_docx_text_order():
     return changed
 
 
+def migrate_cancellation_notices():
+    """Уже разобранные извещения, которые только отменяют другие ('027 cancelled, buoy removed'),
+    помечаем как отмены, чтобы они не показывались в Raspan."""
+    word = re.compile(r"cancel|removed|withdrawn|no longer|מבוטל", re.I)
+    changed = 0
+    with RASPAN_LOCK:
+        db = raspan_db()
+        cancellers = {r.get("cancelled_by") for r in db["notices"].values() if r.get("cancelled_by")}
+        for key, rec in db["notices"].items():
+            if rec.get("cancellation_notice") or rec.get("manual"):
+                continue
+            number = rec.get("number_key") or key
+            if number in cancellers and word.search(rec.get("title") or ""):
+                rec["cancellation_notice"] = True
+                changed += 1
+    if changed:
+        raspan_save()
+    return changed
+
+
 def reparse_uid(uid):
     """Заново отдаёт одно письмо ИИ и обновляет архив (ручные пометки сохраняются)."""
     mail = connect_gmail()
@@ -3410,7 +3432,7 @@ MAP_SIZE = 900
 MAP_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 MAP_TILE_UA = "NavtexIsraelBot/1.0 (Telegram bot for skippers)"
 MAP_TILES_DIR = os.path.join(DATA_DIR, "tiles")
-MAP_CACHE_DIR = os.path.join(DATA_DIR, "maps2")
+MAP_CACHE_DIR = os.path.join(DATA_DIR, "maps5")
 MAP_LAT_RANGE = (20.0, 46.0)
 MAP_REF_PORTS = [
     ("Haifa", 32.82, 35.00), ("Hadera", 32.47, 34.88), ("Tel Aviv", 32.09, 34.77),
@@ -3622,45 +3644,20 @@ def _font(size):
         return None
 
 
-def render_coords_map(groups, shape_hint_text="", contexts=None):
-    """groups: список групп точек [(lat, lon), ...]. Возвращает JPEG bytes или None."""
-    if Image is None:
-        return None
+def _nearest_port(lat, lon):
+    best = None
+    for name, plat, plon in MAP_REF_PORTS:
+        d = math.hypot(plat - lat, (plon - lon) * math.cos(math.radians(lat)))
+        if best is None or d < best[0]:
+            best = (d, name, plat, plon)
+    return best
+
+
+def _draw_view(groups, contexts, bbox, size, detailed=True):
+    """Рисует один кадр карты. bbox = (lat_min, lat_max, lon_min, lon_max)."""
     from PIL import ImageDraw
 
-    pts = [p for g in groups for p in g]
-    if not pts:
-        return None
-
-    lat_min = min(p[0] for p in pts)
-    lat_max = max(p[0] for p in pts)
-    lon_min = min(p[1] for p in pts)
-    lon_max = max(p[1] for p in pts)
-
-    # Маленький район в открытом море: добавляем в кадр ближайший порт,
-    # чтобы был виден берег и было понятно, где это.
-    if (lat_max - lat_min) < 1.5 and (lon_max - lon_min) < 1.5:
-        clat, clon = (lat_min + lat_max) / 2, (lon_min + lon_max) / 2
-        best = None
-        for name, plat, plon in MAP_REF_PORTS:
-            d = math.hypot(plat - clat, (plon - clon) * math.cos(math.radians(clat)))
-            if best is None or d < best[0]:
-                best = (d, plat, plon)
-        if best and best[0] < 2.5:
-            _, plat, plon = best
-            lat_min, lat_max = min(lat_min, plat), max(lat_max, plat)
-            lon_min, lon_max = min(lon_min, plon), max(lon_max, plon)
-
-    # минимальный размер вида, чтобы был виден берег вокруг
-    min_span = 0.4
-    if lat_max - lat_min < min_span:
-        c = (lat_max + lat_min) / 2
-        lat_min, lat_max = c - min_span / 2, c + min_span / 2
-    if lon_max - lon_min < min_span:
-        c = (lon_max + lon_min) / 2
-        lon_min, lon_max = c - min_span / 2, c + min_span / 2
-
-    size = MAP_SIZE
+    lat_min, lat_max, lon_min, lon_max = bbox
     margin = 0.15
     zoom = 3
     for z in range(13, 2, -1):
@@ -3688,110 +3685,217 @@ def render_coords_map(groups, shape_hint_text="", contexts=None):
         x, y = _lonlat_to_px(p[0], p[1], zoom)
         return (x - left, y - top)
 
+    red = (220, 30, 30)
+    lw = 4 if detailed else 3
+
     overlay = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
-    red = (220, 30, 30)
-
-    contexts = contexts or [shape_hint_text] * len(groups)
     for g, ctx in zip(groups, contexts):
         shape = guess_shape(ctx, len(g))
         xy = [px(p) for p in g]
         if shape == "polygon" and len(xy) >= 3:
             od.polygon(xy, fill=red + (70,))
-            od.line(xy + [xy[0]], fill=red + (255,), width=4)
+            od.line(xy + [xy[0]], fill=red + (255,), width=lw)
         elif len(xy) >= 2:
-            od.line(xy, fill=red + (255,), width=4)
+            od.line(xy, fill=red + (255,), width=lw)
 
     canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
     d = ImageDraw.Draw(canvas)
 
-    # слишком маленькие фигуры обводим кольцом, чтобы их было видно
+    # маленькие фигуры обводим одним кольцом
+    rings = []
     for g in groups:
         xy = [px(p) for p in g]
         xs, ys = [q[0] for q in xy], [q[1] for q in xy]
         if max(xs) - min(xs) < 24 and max(ys) - min(ys) < 24:
-            cx_, cy_ = sum(xs) / len(xs), sum(ys) / len(ys)
-            for rr, ww in ((22, 4), (30, 2)):
-                d.ellipse((cx_ - rr, cy_ - rr, cx_ + rr, cy_ + rr), outline=red, width=ww)
-    font = _font(18)
+            c = (sum(xs) / len(xs), sum(ys) / len(ys))
+            if not any(math.hypot(c[0] - r[0], c[1] - r[1]) < 40 for r in rings):
+                rings.append(c)
+    rr = 26 if detailed else 14
+    for cx_, cy_ in rings:
+        d.ellipse((cx_ - rr, cy_ - rr, cx_ + rr, cy_ + rr), outline=red, width=3)
+
+    if detailed:
+        font = _font(18)
+        for g in groups:
+            xy = [px(p) for p in g]
+            n = len(xy)
+            # кружки точек: пропускаем те, что слиплись с уже нарисованными
+            drawn = []
+            for x, y in xy:
+                if all(math.hypot(x - a, y - b) >= 12 for a, b in drawn):
+                    r = 7 if n == 1 else 5
+                    d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255), outline=red, width=3)
+                    drawn.append((x, y))
+            if n < 2:
+                continue
+            # номера: сначала первая и последняя, потом остальные, без наложений
+            order = [0, n - 1] + list(range(1, n - 1))
+            placed = []
+            for k in order:
+                x, y = xy[k]
+                if all(math.hypot(x - a, y - b) >= 26 for a, b in placed):
+                    d.text((x + 8, y - 22), str(k + 1), fill=(0, 0, 0), font=font, stroke_width=3, stroke_fill=(255, 255, 255))
+                    placed.append((x, y))
+
+    return canvas, tiles_ok > 0, (lambda lat, lon: px((lat, lon)))
+
+
+def render_coords_map(groups, shape_hint_text="", contexts=None):
+    """Карта района. Если берега в кадре нет, в углу добавляется маленькая обзорная карта.
+    Возвращает (JPEG bytes, есть ли подложка) или None."""
+    if Image is None:
+        return None
+    from PIL import ImageDraw
+
+    pts = [p for g in groups for p in g]
+    if not pts:
+        return None
+    contexts = contexts or [shape_hint_text] * len(groups)
+
+    lat_min = min(p[0] for p in pts)
+    lat_max = max(p[0] for p in pts)
+    lon_min = min(p[1] for p in pts)
+    lon_max = max(p[1] for p in pts)
+
+    min_span = 0.12  # ~7 миль
+    if lat_max - lat_min < min_span:
+        c = (lat_max + lat_min) / 2
+        lat_min, lat_max = c - min_span / 2, c + min_span / 2
+    if lon_max - lon_min < min_span:
+        c = (lon_max + lon_min) / 2
+        lon_min, lon_max = c - min_span / 2, c + min_span / 2
+
+    size = MAP_SIZE
+    canvas, tiles_ok, _ = _draw_view(groups, contexts, (lat_min, lat_max, lon_min, lon_max), size)
+
+    # Есть ли рядом порт? Если нет - обзорная карта в углу, чтобы было понятно, где это.
+    clat, clon = (lat_min + lat_max) / 2, (lon_min + lon_max) / 2
+    near = _nearest_port(clat, clon)
+    span = max(lat_max - lat_min, lon_max - lon_min)
+    if near and near[0] > span * 0.7 and near[0] < 4.0:
+        _, _, plat, plon = near
+        pad = 0.15
+        ib = (
+            min(lat_min, plat) - pad, max(lat_max, plat) + pad,
+            min(lon_min, plon) - pad, max(lon_max, plon) + pad,
+        )
+        isize = 300
+        inset, _, ipx = _draw_view(groups, contexts, ib, isize, detailed=False)
+        di = ImageDraw.Draw(inset)
+        # рамка показывает, где основной кадр
+        x0, y0 = ipx(lat_max, lon_min)
+        x1, y1 = ipx(lat_min, lon_max)
+        if x1 - x0 < 14:
+            m = (x0 + x1) / 2
+            x0, x1 = m - 7, m + 7
+        if y1 - y0 < 14:
+            m = (y0 + y1) / 2
+            y0, y1 = m - 7, m + 7
+        di.rectangle((x0, y0, x1, y1), outline=(20, 20, 20), width=2)
+        di.rectangle((0, 0, isize - 1, isize - 1), outline=(40, 40, 40), width=3)
+        canvas.paste(inset, (size - isize - 10, 10))
+
+    d = ImageDraw.Draw(canvas)
     small = _font(14)
-
-    total = sum(len(g) for g in groups)
-    for g in groups:
-        xy = [px(p) for p in g]
-        span_px = max(max(q[0] for q in xy) - min(q[0] for q in xy),
-                      max(q[1] for q in xy) - min(q[1] for q in xy))
-        # номера только если точки не слипаются
-        label = total <= 40 and len(g) > 1 and span_px >= 18 * len(g) ** 0.5 * 3
-        for i, p in enumerate(g, start=1):
-            x, y = px(p)
-            r = 7 if len(g) == 1 else 5
-            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255), outline=red, width=3)
-            if label:
-                d.text((x + 8, y - 22), str(i), fill=(0, 0, 0), font=font, stroke_width=3, stroke_fill=(255, 255, 255))
-
     note = "© OpenStreetMap contributors" if tiles_ok else "Map tiles unavailable"
     d.rectangle((0, size - 22, size, size), fill=(255, 255, 255))
     d.text((6, size - 20), note + " · not for navigation", fill=(60, 60, 60), font=small)
 
     bio = BytesIO()
     canvas.save(bio, format="JPEG", quality=85)
-    return bio.getvalue(), tiles_ok > 0
+    return bio.getvalue(), tiles_ok
+
+
+def cluster_groups(items, gap_deg=0.3):
+    """Объединяет близкие группы; далёкие районы пойдут на разные карты."""
+    boxes = []
+    for g, ctx in items:
+        lats = [p[0] for p in g]
+        lons = [p[1] for p in g]
+        boxes.append((min(lats), max(lats), min(lons), max(lons)))
+    parent = list(range(len(items)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for a in range(len(items)):
+        for b in range(a + 1, len(items)):
+            A, B = boxes[a], boxes[b]
+            dlat = max(0.0, max(A[0], B[0]) - min(A[1], B[1]))
+            dlon = max(0.0, max(A[2], B[2]) - min(A[3], B[3]))
+            if math.hypot(dlat, dlon) <= gap_deg:
+                parent[find(a)] = find(b)
+
+    clusters = {}
+    for k in range(len(items)):
+        clusters.setdefault(find(k), []).append(items[k])
+    return list(clusters.values())[:4]
+
+
+def coords_maps_for_text(text, cache_name=None):
+    """Пути к картинкам-картам для текста (по одной на каждый отдельный район)."""
+    with_ctx = coordinate_groups_ctx(text)
+    if not with_ctx:
+        return []
+
+    items = []
+    for g, ctx in with_ctx:
+        # если перед группой нет подсказки и группа одна, смотрим на весь текст
+        if guess_shape(ctx, 3) == "polygon" and not re.search(r"\b(area|bounded|polygon|zone)\b", ctx.lower()):
+            ctx = ctx if len(with_ctx) > 1 else text
+        items.append((g, ctx))
+
+    import hashlib
+    base = safe_name(
+        cache_name or hashlib.sha1(
+            json.dumps([g for g, _ in items]).encode() + (text or "").encode("utf-8", "ignore")
+        ).hexdigest()[:16],
+        60,
+    )
+
+    os.makedirs(MAP_CACHE_DIR, exist_ok=True)
+    paths = []
+    for n, cluster in enumerate(cluster_groups(items), start=1):
+        name = f"{base}_{n}.jpg"
+        path = os.path.join(MAP_CACHE_DIR, name)
+        if os.path.exists(path):
+            paths.append(path)
+            continue
+        res = render_coords_map([g for g, _ in cluster], text, [c for _, c in cluster])
+        if not res:
+            continue
+        data, tiles_ok = res
+        if not tiles_ok:
+            path = os.path.join(MAP_CACHE_DIR, "_tmp_" + name)  # без подложки не кешируем
+        with open(path, "wb") as fh:
+            fh.write(data)
+        paths.append(path)
+    return paths
 
 
 def coords_map_for_text(text, cache_name=None):
-    """Путь к картинке-карте для текста или None. Готовые картинки кешируются."""
-    with_ctx = coordinate_groups_ctx(text)
-    groups = [g for g, _ in with_ctx]
-    if not groups:
-        return None
-    contexts = []
-    for g, ctx in with_ctx:
-        # если перед группой нет подсказки, смотрим на весь текст
-        if guess_shape(ctx, 3) == "polygon" and not re.search(r"\b(area|bounded|polygon|zone)\b", ctx.lower()):
-            ctx = ctx if len(with_ctx) > 1 else text
-        contexts.append(ctx)
-
-    import hashlib
-    digest = hashlib.sha1(
-        json.dumps(groups).encode() + (text or "").encode("utf-8", "ignore")
-    ).hexdigest()[:16]
-    name = safe_name(cache_name or digest, 60) + ".jpg"
-    path = os.path.join(MAP_CACHE_DIR, name)
-    if os.path.exists(path):
-        return path
-
-    res = render_coords_map(groups, text, contexts)
-    if not res:
-        return None
-    data, tiles_ok = res
-    if not tiles_ok:
-        # без подложки не кешируем - в следующий раз попробуем снова
-        tmp = os.path.join(MAP_CACHE_DIR, "_tmp_" + name)
-        os.makedirs(MAP_CACHE_DIR, exist_ok=True)
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        return tmp
-
-    os.makedirs(MAP_CACHE_DIR, exist_ok=True)
-    with open(path, "wb") as fh:
-        fh.write(data)
-    return path
+    paths = coords_maps_for_text(text, cache_name)
+    return paths[0] if paths else None
 
 
 def send_coords_map(bot, chat_id, text, cache_name=None):
     try:
-        path = coords_map_for_text(text, cache_name)
+        paths = coords_maps_for_text(text, cache_name)
     except Exception:
-        path = None
-    if not path:
-        return False
-    try:
-        with open(path, "rb") as fh:
-            bot.send_photo(chat_id=chat_id, photo=fh)
-        return True
-    except Exception:
-        return False
+        paths = []
+    sent = False
+    for path in paths:
+        try:
+            with open(path, "rb") as fh:
+                bot.send_photo(chat_id=chat_id, photo=fh)
+            sent = True
+        except Exception:
+            continue
+    return sent
 
 
 # ---------------- WEATHER / GOV / NAVAREA BUTTONS ----------------
@@ -4016,6 +4120,7 @@ def main():
 
     try:
         migrate_docx_text_order()
+        migrate_cancellation_notices()
     except Exception as e:
         print("migration error:", e)
 
