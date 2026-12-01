@@ -3410,8 +3410,15 @@ MAP_SIZE = 900
 MAP_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 MAP_TILE_UA = "NavtexIsraelBot/1.0 (Telegram bot for skippers)"
 MAP_TILES_DIR = os.path.join(DATA_DIR, "tiles")
-MAP_CACHE_DIR = os.path.join(DATA_DIR, "maps")
+MAP_CACHE_DIR = os.path.join(DATA_DIR, "maps2")
 MAP_LAT_RANGE = (20.0, 46.0)
+MAP_REF_PORTS = [
+    ("Haifa", 32.82, 35.00), ("Hadera", 32.47, 34.88), ("Tel Aviv", 32.09, 34.77),
+    ("Ashdod", 31.82, 34.64), ("Ashkelon", 31.68, 34.55), ("Eilat", 29.55, 34.95),
+    ("Limassol", 34.67, 33.04), ("Larnaca", 34.91, 33.64), ("Paphos", 34.75, 32.41),
+    ("Famagusta", 35.12, 33.94), ("Beirut", 33.90, 35.51), ("Port Said", 31.26, 32.30),
+    ("Rhodes", 36.45, 28.23), ("Antalya", 36.88, 30.70), ("Mersin", 36.79, 34.63),
+]
 MAP_LON_RANGE = (10.0, 45.0)
 
 _COORD_PATTERNS = None
@@ -3630,8 +3637,22 @@ def render_coords_map(groups, shape_hint_text="", contexts=None):
     lon_min = min(p[1] for p in pts)
     lon_max = max(p[1] for p in pts)
 
+    # Маленький район в открытом море: добавляем в кадр ближайший порт,
+    # чтобы был виден берег и было понятно, где это.
+    if (lat_max - lat_min) < 1.5 and (lon_max - lon_min) < 1.5:
+        clat, clon = (lat_min + lat_max) / 2, (lon_min + lon_max) / 2
+        best = None
+        for name, plat, plon in MAP_REF_PORTS:
+            d = math.hypot(plat - clat, (plon - clon) * math.cos(math.radians(clat)))
+            if best is None or d < best[0]:
+                best = (d, plat, plon)
+        if best and best[0] < 2.5:
+            _, plat, plon = best
+            lat_min, lat_max = min(lat_min, plat), max(lat_max, plat)
+            lon_min, lon_max = min(lon_min, plon), max(lon_max, plon)
+
     # минимальный размер вида, чтобы был виден берег вокруг
-    min_span = 0.25
+    min_span = 0.4
     if lat_max - lat_min < min_span:
         c = (lat_max + lat_min) / 2
         lat_min, lat_max = c - min_span / 2, c + min_span / 2
@@ -3683,16 +3704,30 @@ def render_coords_map(groups, shape_hint_text="", contexts=None):
 
     canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
     d = ImageDraw.Draw(canvas)
+
+    # слишком маленькие фигуры обводим кольцом, чтобы их было видно
+    for g in groups:
+        xy = [px(p) for p in g]
+        xs, ys = [q[0] for q in xy], [q[1] for q in xy]
+        if max(xs) - min(xs) < 24 and max(ys) - min(ys) < 24:
+            cx_, cy_ = sum(xs) / len(xs), sum(ys) / len(ys)
+            for rr, ww in ((22, 4), (30, 2)):
+                d.ellipse((cx_ - rr, cy_ - rr, cx_ + rr, cy_ + rr), outline=red, width=ww)
     font = _font(18)
     small = _font(14)
 
-    label = sum(len(g) for g in groups) <= 40
+    total = sum(len(g) for g in groups)
     for g in groups:
+        xy = [px(p) for p in g]
+        span_px = max(max(q[0] for q in xy) - min(q[0] for q in xy),
+                      max(q[1] for q in xy) - min(q[1] for q in xy))
+        # номера только если точки не слипаются
+        label = total <= 40 and len(g) > 1 and span_px >= 18 * len(g) ** 0.5 * 3
         for i, p in enumerate(g, start=1):
             x, y = px(p)
             r = 7 if len(g) == 1 else 5
             d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255), outline=red, width=3)
-            if label and len(g) > 1:
+            if label:
                 d.text((x + 8, y - 22), str(i), fill=(0, 0, 0), font=font, stroke_width=3, stroke_fill=(255, 255, 255))
 
     note = "© OpenStreetMap contributors" if tiles_ok else "Map tiles unavailable"
