@@ -591,7 +591,21 @@ def add_mmsi_links(text):
         url = f"https://www.marinetraffic.com/en/ais/details/ships/mmsi:{mmsi}"
         return f'{prefix}<a href="{url}">{mmsi}</a>'
 
-    return pattern.sub(repl, text)
+    text = pattern.sub(repl, text)
+
+    # IMO 9726217 / IMO: 9726217 / IMO No. 9726217 - тоже ссылка на MarineTraffic
+    imo_pattern = re.compile(
+        r'(?P<prefix>\bIMO\b(?:\s*(?:No\.?|number|nr\.?))?[\s:#=\-|.()]*)'
+        r'(?P<imo>\d{7})(?!\d)',
+        re.I
+    )
+
+    def imo_repl(m):
+        imo = m.group("imo")
+        url = f"https://www.marinetraffic.com/en/ais/details/ships/imo:{imo}"
+        return f'{m.group("prefix")}<a href="{url}">{imo}</a>'
+
+    return imo_pattern.sub(imo_repl, text)
 
 
 def add_coordinate_links(text):
