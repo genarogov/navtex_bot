@@ -7,6 +7,8 @@ import email
 import tempfile
 import threading
 import html
+import base64
+import math
 from io import BytesIO
 from datetime import datetime, date, timezone, timedelta
 from email.header import decode_header
@@ -24,7 +26,11 @@ EMAIL_PASS = os.getenv("EMAIL_PASS")
 IMS_API_TOKEN = os.getenv("IMS_API_TOKEN", "").strip()
 
 # ---------------- CACHE ----------------
-CACHE_FILE = "cache.json"
+# DATA_DIR - папка постоянного диска Railway (Volume). Если не задана,
+# всё лежит там же, где раньше.
+DATA_DIR = os.getenv("DATA_DIR", "").strip() or "."
+os.makedirs(DATA_DIR, exist_ok=True)
+CACHE_FILE = os.path.join(DATA_DIR, "cache.json")
 TAIL_SCAN_LIMIT = 40
 
 # ---------------- GMAIL FILTERS ----------------
@@ -138,14 +144,22 @@ WEATHER_BUTTONS = [
     "🌤 Ashqelon Port",
 ]
 
+# Временно: кнопки буёв и станций IMS скрыты (код не удалён).
+# Чтобы вернуть их, поставь True.
+SHOW_LIVE_WEATHER = False
+
 WEATHER_KEYBOARD = [
     [GOV_BUTTON, NAVAREA_BUTTON],
     [FORECAST_BUTTON],
-    ["🌤 Haifa Technion", HAIFA_BUOY_BUTTON],
-    ["🌤 Hadera Port", "🌤 Ashqelon Port"],
-    ["🌤 Ashdod Port", ASHDOD_BUOY_BUTTON],
-    ["🏝 Tel Aviv Coast"],
 ]
+
+if SHOW_LIVE_WEATHER:
+    WEATHER_KEYBOARD += [
+        ["🌤 Haifa Technion", HAIFA_BUOY_BUTTON],
+        ["🌤 Hadera Port", "🌤 Ashqelon Port"],
+        ["🌤 Ashdod Port", ASHDOD_BUOY_BUTTON],
+        ["🏝 Tel Aviv Coast"],
+    ]
 
 # ---------------- LOCK ----------------
 MAIL_LOCK = threading.Lock()
@@ -223,8 +237,10 @@ def load_cache():
 
 
 def save_cache(data):
-    with open(CACHE_FILE, "w", encoding="utf-8") as f:
+    tmp_path = CACHE_FILE + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, CACHE_FILE)
 
 
 cache = load_cache()
@@ -577,268 +593,30 @@ def add_mmsi_links(text):
 
 
 def add_coordinate_links(text):
-    safe = html_escape(text or "")
-
-    pattern_latn_longe = re.compile(
-        r'(?:(?:^)|(?:\b\d+\.\s*))'
-        r'(?P<lat_deg>\d{1,2})\s+'
-        r'(?P<lat_min>\d{2})\s+'
-        r'(?P<lat_sec>\d{2}(?:\.\d+)?)\s+'
-        r'(?P<lon_deg>\d{3})\s+'
-        r'(?P<lon_min>\d{2})\s+'
-        r'(?P<lon_sec>\d{2}(?:\.\d+)?)'
-        r'(?:\s*\([^)]*\))?',
-        re.I | re.M
-    )
-
-    def parse_latn_longe(m):
-        lat = dms_to_decimal(
-            m.group("lat_deg"),
-            m.group("lat_min"),
-            m.group("lat_sec"),
-            "N"
-        )
-        lon = dms_to_decimal(
-            m.group("lon_deg"),
-            m.group("lon_min"),
-            m.group("lon_sec"),
-            "E"
-        )
-        return lat, lon
-
-    safe = replace_coordinates(safe, pattern_latn_longe, parse_latn_longe)
-
-    pattern_dms = re.compile(
-        r'(?P<lat_deg>\d{1,2})\s*[°º]?\s*'
-        r'(?P<lat_min>\d{1,2})\s*[\'′]?\s*'
-        r'(?P<lat_sec>\d{1,2}(?:\.\d+)?)\s*(?:["″])?\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon_deg>\d{1,3})\s*[°º]?\s*'
-        r'(?P<lon_min>\d{1,2})\s*[\'′]?\s*'
-        r'(?P<lon_sec>\d{1,2}(?:\.\d+)?)\s*(?:["″])?\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    def parse_dms(m):
-        lat = dms_to_decimal(
-            m.group("lat_deg"),
-            m.group("lat_min"),
-            m.group("lat_sec"),
-            m.group("lat_dir")
-        )
-        lon = dms_to_decimal(
-            m.group("lon_deg"),
-            m.group("lon_min"),
-            m.group("lon_sec"),
-            m.group("lon_dir")
-        )
-        return lat, lon
-
-    safe = replace_coordinates(safe, pattern_dms, parse_dms)
-
-    pattern_dm = re.compile(
-        r'(?P<lat_deg>\d{1,2})\s*[°º]?\s*[-–—:/,\s]?\s*'
-        r'(?P<lat_min>\d{1,2}(?:\.\d+)?)\s*[\'′]?\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon_deg>\d{1,3})\s*[°º]?\s*[-–—:/,\s]?\s*'
-        r'(?P<lon_min>\d{1,2}(?:\.\d+)?)\s*[\'′]?\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    def parse_dm(m):
-        lat = dm_to_decimal(
-            m.group("lat_deg"),
-            m.group("lat_min"),
-            m.group("lat_dir")
-        )
-        lon = dm_to_decimal(
-            m.group("lon_deg"),
-            m.group("lon_min"),
-            m.group("lon_dir")
-        )
-        return lat, lon
-
-    safe = replace_coordinates(safe, pattern_dm, parse_dm)
-
-    pattern_compact_dm = re.compile(
-        r'(?P<lat_deg>\d{2})(?P<lat_min>\d{2}(?:\.\d+)?)\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon_deg>\d{3})(?P<lon_min>\d{2}(?:\.\d+)?)\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    safe = replace_coordinates(safe, pattern_compact_dm, parse_dm)
-
-    pattern_decimal = re.compile(
-        r'(?P<lat>\d{1,2}(?:\.\d+)?)\s*[°º]?\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon>\d{1,3}(?:\.\d+)?)\s*[°º]?\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    def parse_decimal(m):
-        lat = decimal_signed(m.group("lat"), m.group("lat_dir"))
-        lon = decimal_signed(m.group("lon"), m.group("lon_dir"))
-        return lat, lon
-
-    safe = replace_coordinates(safe, pattern_decimal, parse_decimal)
-
-    safe = add_mmsi_links(safe)
-
-    return safe
+    """Делает координаты ссылками на карту, без вложенных и неверных ссылок."""
+    text = text or ""
+    parts = []
+    pos = 0
+    for start, end, lat, lon in coord_spans(text):
+        parts.append(html_escape(text[pos:start]))
+        url = f"https://maps.google.com/?q={lat:.6f},{lon:.6f}"
+        parts.append(f'<a href="{url}">{html_escape(text[start:end].strip())}</a>')
+        if text[start:end] != text[start:end].rstrip():
+            parts.append(html_escape(text[start:end][len(text[start:end].rstrip()):]))
+        pos = end
+    parts.append(html_escape(text[pos:]))
+    return add_mmsi_links("".join(parts))
 
 
 def extract_coordinates_for_filter(text):
-    text = text or ""
-    coords = []
-
-    pattern_latn_longe = re.compile(
-        r'(?:(?:^)|(?:\b\d+\.\s*))'
-        r'(?P<lat_deg>\d{1,2})\s+'
-        r'(?P<lat_min>\d{2})\s+'
-        r'(?P<lat_sec>\d{2}(?:\.\d+)?)\s+'
-        r'(?P<lon_deg>\d{3})\s+'
-        r'(?P<lon_min>\d{2})\s+'
-        r'(?P<lon_sec>\d{2}(?:\.\d+)?)'
-        r'(?:\s*\([^)]*\))?',
-        re.I | re.M
-    )
-
-    for m in pattern_latn_longe.finditer(text):
-        try:
-            lat = dms_to_decimal(
-                m.group("lat_deg"),
-                m.group("lat_min"),
-                m.group("lat_sec"),
-                "N"
-            )
-            lon = dms_to_decimal(
-                m.group("lon_deg"),
-                m.group("lon_min"),
-                m.group("lon_sec"),
-                "E"
-            )
-            coords.append((lat, lon))
-        except Exception:
-            pass
-
-    pattern_dms = re.compile(
-        r'(?P<lat_deg>\d{1,2})\s*[°º]?\s*'
-        r'(?P<lat_min>\d{1,2})\s*[\'′]?\s*'
-        r'(?P<lat_sec>\d{1,2}(?:\.\d+)?)\s*(?:["″])?\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon_deg>\d{1,3})\s*[°º]?\s*'
-        r'(?P<lon_min>\d{1,2})\s*[\'′]?\s*'
-        r'(?P<lon_sec>\d{1,2}(?:\.\d+)?)\s*(?:["″])?\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    for m in pattern_dms.finditer(text):
-        try:
-            lat = dms_to_decimal(
-                m.group("lat_deg"),
-                m.group("lat_min"),
-                m.group("lat_sec"),
-                m.group("lat_dir")
-            )
-            lon = dms_to_decimal(
-                m.group("lon_deg"),
-                m.group("lon_min"),
-                m.group("lon_sec"),
-                m.group("lon_dir")
-            )
-            coords.append((lat, lon))
-        except Exception:
-            pass
-
-    pattern_dm = re.compile(
-        r'(?P<lat_deg>\d{1,2})\s*[°º]?\s*[-–—:/,\s]?\s*'
-        r'(?P<lat_min>\d{1,2}(?:\.\d+)?)\s*[\'′]?\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon_deg>\d{1,3})\s*[°º]?\s*[-–—:/,\s]?\s*'
-        r'(?P<lon_min>\d{1,2}(?:\.\d+)?)\s*[\'′]?\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    for m in pattern_dm.finditer(text):
-        try:
-            lat = dm_to_decimal(
-                m.group("lat_deg"),
-                m.group("lat_min"),
-                m.group("lat_dir")
-            )
-            lon = dm_to_decimal(
-                m.group("lon_deg"),
-                m.group("lon_min"),
-                m.group("lon_dir")
-            )
-            coords.append((lat, lon))
-        except Exception:
-            pass
-
-    pattern_compact_dm = re.compile(
-        r'(?P<lat_deg>\d{2})(?P<lat_min>\d{2}(?:\.\d+)?)\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon_deg>\d{3})(?P<lon_min>\d{2}(?:\.\d+)?)\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    for m in pattern_compact_dm.finditer(text):
-        try:
-            lat = dm_to_decimal(
-                m.group("lat_deg"),
-                m.group("lat_min"),
-                m.group("lat_dir")
-            )
-            lon = dm_to_decimal(
-                m.group("lon_deg"),
-                m.group("lon_min"),
-                m.group("lon_dir")
-            )
-            coords.append((lat, lon))
-        except Exception:
-            pass
-
-    pattern_decimal = re.compile(
-        r'(?P<lat>\d{1,2}(?:\.\d+)?)\s*[°º]?\s*'
-        r'(?P<lat_dir>[NS])'
-        r'[\s,;/:\-–—]*'
-        r'(?P<lon>\d{1,3}(?:\.\d+)?)\s*[°º]?\s*'
-        r'(?P<lon_dir>[EW])',
-        re.I
-    )
-
-    for m in pattern_decimal.finditer(text):
-        try:
-            lat = decimal_signed(m.group("lat"), m.group("lat_dir"))
-            lon = decimal_signed(m.group("lon"), m.group("lon_dir"))
-            coords.append((lat, lon))
-        except Exception:
-            pass
-
     uniq = []
     seen = set()
-    for lat, lon in coords:
+    for lat, lon in coords_in_order(text or ""):
         key = (round(lat, 6), round(lon, 6))
         if key in seen:
             continue
         seen.add(key)
         uniq.append((lat, lon))
-
     return uniq
 
 
@@ -1993,40 +1771,7 @@ def message_matches(msg):
     }
 
 
-# ---------------- RASPAN ARCHIVE ----------------
-def normalize_notice_number(value):
-    if not value:
-        return None
-
-    m = re.search(
-        r'\b(\d{1,5})\s*/\s*(\d{2,4})\b',
-        str(value)
-    )
-
-    if not m:
-        return None
-
-    return f"{m.group(1)}/{m.group(2)}"
-
-
-def extract_notice_number_from_text(text):
-    if not text:
-        return None
-
-    patterns = [
-        r'\b(?:notice\s*(?:to)?\s*mariners?|notice)\s*(?:no\.?|number)?\s*[:#-]?\s*(\d{1,5}\s*/\s*\d{2,4})\b',
-        r'\bno\.\s*(\d{1,5}\s*/\s*\d{2,4})\b',
-        r'\b(\d{1,5}\s*/\s*\d{2,4})\b',
-    ]
-
-    for pattern in patterns:
-        m = re.search(pattern, str(text), re.I)
-        if m:
-            return normalize_notice_number(m.group(1))
-
-    return None
-
-
+# ---------------- MAIL HELPERS ----------------
 def extract_email_text(msg):
     parts = []
 
@@ -2101,64 +1846,6 @@ def extract_email_text(msg):
     return "\n".join(parts)
 
 
-def extract_cancellation_targets(text):
-    if not text:
-        return []
-
-    text = str(text)
-
-    targets = []
-
-    patterns = [
-        r'(?:cancell?ed|canceled|cancels|cancellation|cancel)\b'
-        r'.{0,150}?'
-        r'(?:notice(?:\s+to\s+mariners?)?|no\.?)?'
-        r'\s*[:#-]?\s*(\d{1,5}\s*/\s*\d{2,4})',
-
-        r'(?:cancellation\s+of|cancel(?:led|ed)?\s+of)\b'
-        r'.{0,100}?'
-        r'(\d{1,5}\s*/\s*\d{2,4})',
-
-        r'(?:notice(?:\s+to\s+mariners?)?|no\.?)'
-        r'.{0,100}?'
-        r'(\d{1,5}\s*/\s*\d{2,4})'
-        r'.{0,100}?'
-        r'(?:cancell?ed|canceled|cancel)',
-
-        r'(\d{1,5}\s*/\s*\d{2,4})'
-        r'.{0,100}?'
-        r'(?:cancell?ed|canceled|cancelled|canceled|cancel)',
-    ]
-
-    for pattern in patterns:
-        for m in re.finditer(
-            pattern,
-            text,
-            re.I | re.S
-        ):
-            number = normalize_notice_number(
-                m.group(1)
-            )
-
-            if number and number not in targets:
-                targets.append(number)
-
-    return targets
-
-
-def is_cancellation_message(text):
-    if not text:
-        return False
-
-    return bool(
-        re.search(
-            r'\b(?:cancel(?:led|ed|s|lation|ling)?|cancellation)\b',
-            str(text),
-            re.I
-        )
-    )
-
-
 def fetch_email_by_uid(mail, uid):
     result, msg_data = mail.uid(
         "fetch",
@@ -2188,828 +1875,1187 @@ def fetch_email_by_uid(mail, uid):
     return None
 
 
-def fetch_header_by_uid(mail, uid):
-    result, msg_data = mail.uid(
-        "fetch",
-        str(uid),
-        "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE)])"
-    )
+# ---------------- RASPAN (AI) ----------------
+# Каждое письмо от mot.gov.il разбирается ИИ один раз.
+# Результат и все вложения хранятся в архиве (DATA_DIR),
+# кнопка Raspan читает только архив, в почту ходит фоновая проверка.
 
-    if result != "OK" or not msg_data:
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5").strip()
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+
+RASPAN_CHECK_MINUTES = int(os.getenv("RASPAN_CHECK_MINUTES", "15") or 15)
+RASPAN_FILES_DIR = os.path.join(DATA_DIR, "raspan_files")
+RASPAN_MAX_AI_ATTEMPTS = 3
+RASPAN_MAX_PDF_PAGES = 4
+RASPAN_MAX_IMAGES_FOR_AI = 10
+RASPAN_MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+
+ADMIN_IDS = {
+    x.strip()
+    for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip()
+}
+
+RASPAN_LOCK = threading.RLock()
+RASPAN_SYNC_LOCK = threading.Lock()
+RASPAN_STATE = {"running": False, "done": 0, "total": 0}
+
+try:
+    import pypdfium2 as pdfium
+except Exception:
+    pdfium = None
+
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
+
+def raspan_db():
+    db = cache.get("raspan_ai")
+
+    if not isinstance(db, dict):
+        db = {}
+        cache["raspan_ai"] = db
+
+    db.setdefault("initialized", False)
+    db.setdefault("last_uid", 0)
+    db.setdefault("emails", {})
+    db.setdefault("notices", {})
+    db.setdefault("pending_cancels", {})
+    db.setdefault("retry_uids", [])
+    db.setdefault("subscribers", [])
+    db.setdefault("last_sync", None)
+    db.setdefault("last_error", None)
+
+    return db
+
+
+def raspan_save():
+    with RASPAN_LOCK:
+        save_cache(cache)
+
+
+def israel_today():
+    return datetime.now(ISRAEL_TZ).date()
+
+
+def parse_iso_date(value):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+    except Exception:
         return None
 
-    for item in msg_data:
-        if not isinstance(item, tuple):
-            continue
 
-        raw_bytes = item[1]
+def fmt_date(value):
+    d = parse_iso_date(value)
+    return d.strftime("%d.%m.%Y") if d else None
 
-        if not raw_bytes:
-            continue
 
+def notice_key(number, year=None):
+    """45 / 26 / 045 / 2026 -> '045/2026'"""
+    try:
+        n = int(str(number).strip())
+    except Exception:
+        return None
+
+    if year in (None, "", 0):
+        y = israel_today().year
+    else:
         try:
-            return email.message_from_bytes(
-                raw_bytes
-            )
+            y = int(str(year).strip())
         except Exception:
+            return None
+
+    if y < 100:
+        y += 2000
+    elif y < 1000:
+        # "026" -> 2026
+        y = 2000 + (y % 100)
+
+    if n <= 0 or y < 2000 or y > 2100:
+        return None
+
+    return f"{n:03d}/{y}"
+
+
+def parse_user_notice_key(text):
+    m = re.search(r"(\d{1,3})\s*(?:[/\-\s]\s*(\d{2,4}))?", text or "")
+    if not m:
+        return None
+    return notice_key(m.group(1), m.group(2))
+
+
+def safe_name(value, limit=80):
+    value = re.sub(r"[^\w.\-]+", "_", str(value or ""), flags=re.U)
+    value = value.strip("._") or "file"
+    return value[:limit]
+
+
+# ---------- attachments ----------
+def email_attachments(msg):
+    files = []
+
+    for part in msg.walk():
+        if part.is_multipart():
             continue
 
-    return None
+        filename = part.get_filename()
+        filename = decode_mime_words(filename) if filename else ""
+        content_type = (part.get_content_type() or "").lower()
+        disposition = str(part.get("Content-Disposition", "")).lower()
+
+        if content_type in ("text/plain", "text/html") and not filename:
+            continue
+
+        if not filename and "attachment" not in disposition:
+            # картинки-логотипы внутри html-письма без имени файла
+            continue
+
+        data = part.get_payload(decode=True)
+        if not data:
+            continue
+
+        if len(data) > RASPAN_MAX_ATTACHMENT_BYTES:
+            continue
+
+        lower = filename.lower()
+
+        if lower.endswith(".docx") or "wordprocessingml" in content_type:
+            kind = "docx"
+        elif lower.endswith(".pdf") or content_type == "application/pdf":
+            kind = "pdf"
+        elif content_type.startswith("image/") or lower.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")):
+            kind = "image"
+        else:
+            kind = "other"
+
+        files.append({
+            "name": filename or f"attachment_{len(files) + 1}",
+            "kind": kind,
+            "mime": content_type,
+            "data": data,
+        })
+
+    return files
 
 
-def get_raspan_uid_list(mail, after_uid=None):
-    result, data = mail.uid(
-        "search",
-        None,
-        "FROM",
-        SENDER_KEYWORD
-    )
+def read_docx_full(file_bytes):
+    """Текст docx: колонтитулы, абзацы и таблицы."""
+    doc = Document(BytesIO(file_bytes))
+    lines = []
 
-    if result != "OK" or not data:
-        return []
+    for section in doc.sections:
+        for p in section.header.paragraphs:
+            t = p.text.strip()
+            if t:
+                lines.append(t)
+        for table in section.header.tables:
+            for row in table.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    lines.append(" | ".join(cells))
 
-    raw_ids = data[0].split()
-    uids = []
+    for p in doc.paragraphs:
+        t = p.text.strip()
+        if t:
+            lines.append(t)
 
-    for raw_uid in raw_ids:
+    for table in doc.tables:
+        for row in table.rows:
+            cells = []
+            for cell in row.cells:
+                t = " ".join(
+                    p.text.strip() for p in cell.paragraphs if p.text.strip()
+                ).strip()
+                if t and (not cells or cells[-1] != t):
+                    cells.append(t)
+            if cells:
+                lines.append(" | ".join(cells))
+
+    return "\n".join(lines)
+
+
+def docx_images(file_bytes, min_bytes=40000):
+    """Крупные картинки внутри docx (схемы, карты). Мелкие логотипы пропускаем."""
+    out = []
+    try:
+        import zipfile
+        with zipfile.ZipFile(BytesIO(file_bytes)) as z:
+            for name in z.namelist():
+                if not name.startswith("word/media/"):
+                    continue
+                if not name.lower().endswith((".png", ".jpg", ".jpeg")):
+                    continue
+                data = z.read(name)
+                if len(data) < min_bytes:
+                    continue
+                if Image is not None:
+                    try:
+                        w, h = Image.open(BytesIO(data)).size
+                        if max(w, h) > 3 * min(w, h):
+                            continue  # полосы бланка и логотипы
+                    except Exception:
+                        continue
+                out.append((os.path.basename(name), data))
+    except Exception:
+        pass
+    return out
+
+
+def pdf_text_and_pages(file_bytes, scale):
+    """Текст PDF и картинки первых страниц (PIL.Image)."""
+    text_parts = []
+    pages = []
+
+    if pdfium is None:
+        return "", pages
+
+    pdf = pdfium.PdfDocument(file_bytes)
+    try:
+        count = min(len(pdf), RASPAN_MAX_PDF_PAGES)
+        for i in range(count):
+            page = pdf[i]
+            try:
+                tp = page.get_textpage()
+                t = tp.get_text_range() or ""
+                if t.strip():
+                    text_parts.append(t.strip())
+            except Exception:
+                pass
+            try:
+                pages.append(page.render(scale=scale).to_pil().convert("RGB"))
+            except Exception:
+                pages.append(None)
+    finally:
+        pdf.close()
+
+    return "\n".join(text_parts), pages
+
+
+def image_for_ai(img, max_side=1400):
+    img = img.convert("RGB")
+    w, h = img.size
+    k = min(1.0, max_side / float(max(w, h)))
+    if k < 1.0:
+        img = img.resize((int(w * k), int(h * k)))
+    bio = BytesIO()
+    img.save(bio, format="JPEG", quality=80)
+    return base64.b64encode(bio.getvalue()).decode("ascii")
+
+
+# ---------- AI ----------
+RASPAN_AI_TOOL = {
+    "name": "record_email",
+    "description": "Record what this e-mail from the Israeli Shipping and Ports Administration contains.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["notice", "cancellation_only", "not_a_notice"],
+                "description": "notice = contains one or more Notices to Mariners (NTM). cancellation_only = only cancels earlier NTMs. not_a_notice = rosters, shipping notices, circulars, anything that is not an NTM.",
+            },
+            "notices": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "number": {"type": "integer"},
+                        "year": {"type": "integer"},
+                        "title": {"type": "string", "description": "Short English subject, max 8 words"},
+                        "start_date": {"type": ["string", "null"], "description": "YYYY-MM-DD or null"},
+                        "end_date": {"type": ["string", "null"], "description": "YYYY-MM-DD or null"},
+                        "open_ended": {"type": "boolean", "description": "true if valid until further notice/information, permanent, or no end by its nature (e.g. new buoy, depth change, permanent removal)"},
+                        "is_correction": {"type": "boolean", "description": "true if this is a corrected / re-issued version of a notice with the same number"},
+                        "source_file": {"type": ["string", "null"], "description": "Exact attachment file name that holds this notice text, or null if it is in the e-mail body"},
+                        "text": {"type": "string", "description": "Full notice text copied VERBATIM from the source (English and Hebrew), coordinates exactly as written. Leave out letterhead and the address/phone footer."},
+                        "doubts": {"type": ["string", "null"], "description": "Short note if something is contradictory or unclear (e.g. header date differs from text, number in subject differs from document). null if all is clear."},
+                    },
+                    "required": ["number", "year", "title", "start_date", "end_date", "open_ended", "is_correction", "source_file", "text", "doubts"],
+                },
+            },
+            "cancels": {
+                "type": "array",
+                "description": "Earlier notices that this e-mail cancels (e.g. 'NTM 065 2026 CANCELLED', 'הודעה ... מבוטלת'). Never list the notices this e-mail itself issues.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "number": {"type": "integer"},
+                        "year": {"type": "integer"},
+                    },
+                    "required": ["number", "year"],
+                },
+            },
+            "maps": {
+                "type": "array",
+                "description": "Charts/maps showing the notice area, found in the provided images.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "image_id": {"type": "string"},
+                        "x0": {"type": "number"},
+                        "y0": {"type": "number"},
+                        "x1": {"type": "number"},
+                        "y1": {"type": "number"},
+                        "notice_number": {"type": ["integer", "null"]},
+                    },
+                    "required": ["image_id", "x0", "y0", "x1", "y1", "notice_number"],
+                },
+            },
+        },
+        "required": ["kind", "notices", "cancels", "maps"],
+    },
+}
+
+RASPAN_AI_PROMPT = """You read e-mails sent by the Israeli Ministry of Transport, Shipping and Ports Administration, to a yacht skipper.
+They are written by a person, so formats vary and typos happen ("TILL FRUTHER NOTICE", empty START/VALID fields, the number in the subject can differ from the number inside the document because an old template was copied).
+
+Rules:
+- Notice number and year: NTM numbers look like "074/2026", "73 / 2026", "32 2026", "32-026", "0 7 4 / 2026". Give number and 4-digit year. If subject and document disagree, use the one that fits the content best and explain in doubts.
+- One e-mail can contain several notices (e.g. "Notice to mariner 49 & 50"). Return each separately with its own source_file.
+- Dates: the e-mail date given below is the date of sending, NOT a validity date. Use START/VALID/End fields and the text. If the text gives exact days (e.g. "on the 29 and 30 of November and 01 of December"), start/end follow them. If the header and the text disagree, take the later end date and write it in doubts.
+- open_ended: true for "until/till further notice/information" (any spelling), "End – Further Notice", permanent changes, new or removed buoys, depth changes, pipelines, or when the notice obviously has no end. If the end is simply not given and it is a temporary event, open_ended=false, end_date=null and write it in doubts.
+- Cancellations: list every earlier NTM that this e-mail cancels, in English or Hebrew ("cancelled", "canceled", "cancel", "no longer valid", "withdrawn", "superseded", "מבוטלת", "בטלה"). A notice never cancels itself. Words like "exercise may be cancelled" are not cancellations.
+- maps: look at the images. If one shows a chart or map of the area, give its image_id and the box around the map (fractions 0..1 of image width/height, x0,y0 top-left, x1,y1 bottom-right), generous rather than tight, including the coordinate table next to it if it is part of the figure. Do not include signatures or letterhead. No map -> empty list.
+- text: copy verbatim, do not translate or summarise. For scanned documents, transcribe what you can read.
+Always call the record_email tool."""
+
+
+def call_anthropic(content):
+    if not ANTHROPIC_API_KEY:
+        raise RuntimeError("ANTHROPIC_API_KEY is not set")
+
+    payload = {
+        "model": ANTHROPIC_MODEL,
+        "max_tokens": 16000,
+        "system": RASPAN_AI_PROMPT,
+        "tools": [RASPAN_AI_TOOL],
+        "tool_choice": {"type": "auto"},
+        "messages": [{"role": "user", "content": content}],
+    }
+    headers = {
+        "x-api-key": ANTHROPIC_API_KEY,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+
+    last_err = None
+    for attempt in range(4):
         try:
-            uid = int(raw_uid)
+            r = requests.post(ANTHROPIC_URL, headers=headers, json=payload, timeout=180)
+        except Exception as e:
+            last_err = e
+            time.sleep(5 * (attempt + 1))
+            continue
 
-            if after_uid is not None and uid <= int(after_uid):
+        if r.status_code in (429, 500, 502, 503, 529):
+            last_err = RuntimeError(f"Anthropic HTTP {r.status_code}")
+            time.sleep(10 * (attempt + 1))
+            continue
+
+        if r.status_code != 200:
+            raise RuntimeError(f"Anthropic HTTP {r.status_code}: {r.text[:300]}")
+
+        data = r.json()
+        for block in data.get("content", []):
+            if block.get("type") == "tool_use":
+                return block.get("input") or {}
+
+        last_err = RuntimeError("AI returned no structured answer")
+        continue
+
+    raise last_err or RuntimeError("AI request failed")
+
+
+def analyze_email(msg, uid):
+    """Готовит письмо для ИИ, вызывает его, возвращает (результат, вложения, картинки страниц)."""
+    subject = decode_mime_words(msg.get("Subject", ""))
+    sent = decode_mime_words(msg.get("Date", ""))
+    body = extract_email_text(msg)
+    body = re.sub(r"[​-‏­͏⁠﻿]+", "", body)
+    body = re.sub(r"[ \t]+", " ", body)
+    body = re.sub(r"\n\s*\n+", "\n", body).strip()[:6000]
+
+    files = email_attachments(msg)
+
+    content = [{
+        "type": "text",
+        "text": f"E-mail subject: {subject}\nE-mail date: {sent}\n\nE-mail body:\n{body or '(empty)'}",
+    }]
+
+    images = {}  # image_id -> {"file": name, "page": n, "img": PIL hi-res}
+    ai_images = 0
+
+    for f in files:
+        f["text"] = ""
+
+        if f["kind"] == "docx":
+            try:
+                f["text"] = read_docx_full(f["data"])
+            except Exception as e:
+                f["text"] = f"(could not read: {e})"
+            content.append({
+                "type": "text",
+                "text": f"Attachment '{f['name']}' (Word) text:\n{f['text'][:15000]}",
+            })
+            if Image is not None:
+                for img_name, img_bytes in docx_images(f["data"]):
+                    if ai_images >= RASPAN_MAX_IMAGES_FOR_AI:
+                        break
+                    try:
+                        img = Image.open(BytesIO(img_bytes)).convert("RGB")
+                    except Exception:
+                        continue
+                    ai_images += 1
+                    image_id = f"img{ai_images}"
+                    images[image_id] = {"file": f["name"], "page": img_name, "img": img}
+                    content.append({"type": "text", "text": f"{image_id}: picture '{img_name}' inside '{f['name']}'"})
+                    content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_for_ai(img)}})
+
+        elif f["kind"] == "pdf":
+            text, pages = "", []
+            try:
+                text, pages = pdf_text_and_pages(f["data"], scale=2.5)
+            except Exception as e:
+                text = f"(could not read: {e})"
+            f["text"] = text
+            content.append({
+                "type": "text",
+                "text": f"Attachment '{f['name']}' (PDF) extracted text:\n{(text or '(no text layer, scanned)')[:15000]}",
+            })
+            for n, img in enumerate(pages, start=1):
+                if img is None or ai_images >= RASPAN_MAX_IMAGES_FOR_AI:
+                    continue
+                ai_images += 1
+                image_id = f"img{ai_images}"
+                images[image_id] = {"file": f["name"], "page": n, "img": img}
+                content.append({"type": "text", "text": f"{image_id}: page {n} of '{f['name']}'"})
+                content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_for_ai(img)}})
+
+        elif f["kind"] == "image" and Image is not None:
+            if ai_images >= RASPAN_MAX_IMAGES_FOR_AI:
                 continue
+            try:
+                img = Image.open(BytesIO(f["data"])).convert("RGB")
+            except Exception:
+                continue
+            ai_images += 1
+            image_id = f"img{ai_images}"
+            images[image_id] = {"file": f["name"], "page": 1, "img": img}
+            content.append({"type": "text", "text": f"{image_id}: image attachment '{f['name']}'"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_for_ai(img)}})
 
-            uids.append(uid)
+        else:
+            content.append({"type": "text", "text": f"Attachment '{f['name']}' ({f['mime']}) not readable."})
 
+    result = call_anthropic(content)
+    return subject, body, files, images, result
+
+
+def crop_map(images, item):
+    info = images.get(str(item.get("image_id", "")))
+    if not info or Image is None:
+        return None
+
+    img = info["img"]
+    w, h = img.size
+
+    try:
+        x0, y0, x1, y1 = [float(item[k]) for k in ("x0", "y0", "x1", "y1")]
+    except Exception:
+        return img
+
+    # иногда модель отдаёт проценты или пиксели
+    if max(x0, y0, x1, y1) > 1.5:
+        if max(x0, x1) <= 100 and max(y0, y1) <= 100:
+            x0, y0, x1, y1 = x0 / 100, y0 / 100, x1 / 100, y1 / 100
+        else:
+            x0, x1 = x0 / w, x1 / w
+            y0, y1 = y0 / h, y1 / h
+
+    x0, x1 = sorted((max(0.0, min(1.0, x0)), max(0.0, min(1.0, x1))))
+    y0, y1 = sorted((max(0.0, min(1.0, y0)), max(0.0, min(1.0, y1))))
+
+    if (x1 - x0) < 0.08 or (y1 - y0) < 0.08:
+        return img  # не уверены в рамке - вся страница
+
+    pad = 0.03
+    x0, y0 = max(0.0, x0 - pad), max(0.0, y0 - pad)
+    x1, y1 = min(1.0, x1 + pad), min(1.0, y1 + pad)
+
+    if (x1 - x0) * (y1 - y0) > 0.85:
+        return img
+
+    return img.crop((int(x0 * w), int(y0 * h), int(x1 * w), int(y1 * h)))
+
+
+def store_bytes(folder, name, data):
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, safe_name(name))
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return path
+
+
+def body_from_docx(text):
+    lines = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if "PAL-YAM" in s.upper() or "P.O.BOX" in s.upper():
+            continue
+        if re.fullmatch(r"(?:N\s*O\s*T\s*I\s*C\s*E\s+T\s*O\s+M\s*A\s*R\s*I\s*N\s*E\s*R\s*S?)", s, re.I):
+            continue
+        lines.append(re.sub(r"\s{3,}", "   ", s))
+    return "\n".join(lines)
+
+
+# ---------- archive ----------
+def notice_status(rec, today=None):
+    """active / open / upcoming / expired / cancelled"""
+    today = today or israel_today()
+
+    manual = rec.get("manual")
+    if manual == "cancelled":
+        return "cancelled"
+    if rec.get("cancellation_notice") and manual != "active":
+        return "cancellation"
+    if rec.get("cancelled_by") and manual != "active":
+        return "cancelled"
+    if manual == "active":
+        return "active"
+
+    start = parse_iso_date(rec.get("start_date"))
+    end = parse_iso_date(rec.get("end_date"))
+
+    if end and end < today:
+        return "expired"
+    if start and start > today:
+        return "upcoming"
+    if not end:
+        return "open"
+    return "active"
+
+
+STATUS_ICON = {
+    "active": "🟢",
+    "open": "♾",
+    "upcoming": "🕒",
+    "expired": "⌛",
+    "cancelled": "❌",
+    "cancellation": "🔁",
+}
+
+
+def validity_text(rec):
+    end = fmt_date(rec.get("end_date"))
+    if end:
+        return end
+    if rec.get("open_ended"):
+        return "Until further notice"
+    return "Not stated"
+
+
+def apply_cancel(db, target_key, by_key, when):
+    """Помечает все записи с этим номером как отменённые. Возвращает список отменённых ключей."""
+    hit = []
+    for key, rec in db["notices"].items():
+        if rec.get("number_key") == target_key and not rec.get("cancelled_by"):
+            rec["cancelled_by"] = by_key
+            rec["cancelled_on"] = when
+            hit.append(key)
+    if not hit:
+        db["pending_cancels"][target_key] = {"by": by_key, "on": when}
+    return hit
+
+
+def ingest_result(db, uid, msg_id, subject, body, files, images, result, email_date):
+    """Кладёт разобранное письмо в архив. Возвращает события для уведомлений."""
+    events = []
+    folder = os.path.join(RASPAN_FILES_DIR, safe_name(msg_id or f"uid{uid}", 60))
+
+    stored_files = []
+    by_name = {}
+    for f in files:
+        try:
+            path = store_bytes(folder, f["name"], f["data"])
         except Exception:
             continue
+        entry = {"name": f["name"], "path": path, "kind": f["kind"]}
+        stored_files.append(entry)
+        by_name[f["name"]] = f
 
+    kind = result.get("kind") or "not_a_notice"
+    notices = result.get("notices") or []
+    own_keys = []
+
+    # карты
+    maps_by_notice = {}
+    for i, item in enumerate(result.get("maps") or [], start=1):
+        try:
+            img = crop_map(images, item)
+        except Exception:
+            img = None
+        if img is None:
+            continue
+        bio = BytesIO()
+        img.convert("RGB").save(bio, format="JPEG", quality=85)
+        path = store_bytes(folder, f"map_{i}.jpg", bio.getvalue())
+        maps_by_notice.setdefault(item.get("notice_number"), []).append({"path": path})
+
+    for n in notices:
+        key = notice_key(n.get("number"), n.get("year"))
+        if not key:
+            continue
+        own_keys.append(key)
+
+        text = (n.get("text") or "").strip()
+        src = n.get("source_file")
+        if src and src in by_name and by_name[src]["kind"] == "docx" and by_name[src].get("text"):
+            text = body_from_docx(by_name[src]["text"])
+
+        record_key = key
+        existing = db["notices"].get(key)
+        if existing and existing.get("uid") != uid and not n.get("is_correction"):
+            # другой документ с тем же номером (человеческая ошибка) - храним рядом
+            if (existing.get("title") or "").lower() != (n.get("title") or "").lower():
+                record_key = f"{key}#{uid}"
+
+        if len(notices) == 1:
+            maps = [m for lst in maps_by_notice.values() for m in lst]
+        else:
+            maps = maps_by_notice.get(n.get("number"), []) + maps_by_notice.get(None, [])
+
+        rec = {
+            "number_key": key,
+            "uid": uid,
+            "msg_id": msg_id,
+            "email_date": email_date,
+            "subject": subject,
+            "title": (n.get("title") or "").strip(),
+            "start_date": n.get("start_date"),
+            "end_date": n.get("end_date"),
+            "open_ended": bool(n.get("open_ended")),
+            "doubts": n.get("doubts"),
+            "text": text,
+            "files": stored_files,
+            "maps": maps,
+            "cancelled_by": None,
+            "cancelled_on": None,
+            "manual": None,
+            "cancellation_notice": kind == "cancellation_only",
+        }
+
+        if existing and record_key == key:
+            # исправленная версия: ручные пометки и отмена сохраняются
+            rec["manual"] = existing.get("manual")
+            rec["cancelled_by"] = existing.get("cancelled_by")
+            rec["cancelled_on"] = existing.get("cancelled_on")
+            if kind != "cancellation_only":
+                events.append(("updated", record_key))
+        elif kind != "cancellation_only":
+            events.append(("new", record_key))
+
+        pend = db["pending_cancels"].pop(key, None)
+        if pend and not rec["cancelled_by"]:
+            rec["cancelled_by"] = pend["by"]
+            rec["cancelled_on"] = pend["on"]
+
+        db["notices"][record_key] = rec
+
+    by_key = own_keys[0] if own_keys else (f"e-mail {email_date}" if email_date else "e-mail")
+    for c in result.get("cancels") or []:
+        target = notice_key(c.get("number"), c.get("year"))
+        if not target or target in own_keys:
+            continue
+        for hit in apply_cancel(db, target, by_key, email_date):
+            events.append(("cancelled", hit))
+
+    db["emails"][msg_id or f"uid{uid}"] = {
+        "uid": uid,
+        "subject": subject,
+        "kind": kind,
+        "notices": own_keys,
+        "date": email_date,
+    }
+
+    return events
+
+
+def raspan_fetch_uids(mail, after_uid):
+    result, data = mail.uid("search", None, "FROM", SENDER_KEYWORD)
+    if result != "OK" or not data or not data[0]:
+        return []
+    uids = []
+    for raw in data[0].split():
+        try:
+            u = int(raw)
+        except Exception:
+            continue
+        if u > int(after_uid or 0):
+            uids.append(u)
     return sorted(uids)
 
 
-def build_raspan_archive_record(
-    entry,
-    payload,
-    uid
-):
-    return {
-        "uid": int(uid),
-        "message_id": entry["id"],
-        "from": entry.get("from", ""),
-        "subject": entry.get("subject", ""),
-        "notice": payload.get("notice", "N/A"),
-        "start": payload.get("start", "N/A"),
-        "valid": payload.get("valid", "N/A"),
-        "body": payload.get("body", "N/A"),
-        "status": "active",
-        "cancelled_by": None,
-    }
-
-
-def update_raspan_cancellation(
-    archive,
-    target_notice,
-    cancelled_by
-):
-    target_notice = normalize_notice_number(
-        target_notice
-    )
-
-    if not target_notice:
-        return
-
-    if target_notice not in archive["cancellations"]:
-        archive["cancellations"][target_notice] = (
-            cancelled_by or "Unknown"
-        )
-
-    record = archive["notices"].get(
-        target_notice
-    )
-
-    if record:
-        record["status"] = "cancelled"
-        record["cancelled_by"] = (
-            cancelled_by or "Unknown"
-        )
-
-
-def parse_raspan_email_entry(entry, uid):
-    msg = entry["msg"]
-
-    subject = entry.get(
-        "subject",
-        ""
-    )
-
-    email_text = extract_email_text(msg)
-
-    doc_text = ""
-
-    file_bytes = extract_docx(msg)
-
-    if file_bytes:
-        try:
-            doc_text = read_docx(
-                file_bytes
-            )
-        except Exception as e:
-            print(
-                "Raspan DOCX parse error:",
-                e
-            )
-
-    combined_text = "\n".join(
-        x for x in (
-            subject,
-            email_text,
-            doc_text
-        )
-        if x
-    )
-
-    payload = None
-
-    if doc_text:
-        try:
-            payload = extract_notice(
-                doc_text
-            )
-        except Exception as e:
-            print(
-                "Raspan notice extraction error:",
-                e
-            )
-
-    if payload is None:
-        payload = {
-            "notice": "N/A",
-            "start": "N/A",
-            "valid": "N/A",
-            "body": "N/A"
-        }
-
-    notice_number = normalize_notice_number(
-        payload.get("notice")
-    )
-
-    if not notice_number:
-        notice_number = extract_notice_number_from_text(
-            subject
-        )
-
-    if not notice_number:
-        notice_number = extract_notice_number_from_text(
-            combined_text
-        )
-
-    if notice_number:
-        payload["notice"] = notice_number
-
-    cancellation_targets = (
-        extract_cancellation_targets(
-            combined_text
-        )
-    )
-
-    source_notice = normalize_notice_number(
-        payload.get("notice")
-    )
-
-    subject_lower = normalize_subject_for_match(
-        subject
-    )
-
-    if (
-        is_cancellation_message(combined_text)
-        and source_notice
-        and (
-            "cancel" in subject_lower
-            or not cancellation_targets
-        )
-        and source_notice not in cancellation_targets
-    ):
-        cancellation_targets.append(
-            source_notice
-        )
-
-    return {
-        "payload": payload,
-        "cancellation_targets": cancellation_targets,
-        "uid": int(uid),
-        "entry": entry,
-        "is_cancellation": bool(
-            cancellation_targets
-        ),
-    }
-
-
-def apply_raspan_email_to_archive(
-    parsed
-):
-    payload = parsed["payload"]
-    entry = parsed["entry"]
-    uid = parsed["uid"]
-
-    source_notice = normalize_notice_number(
-        payload.get("notice")
-    )
-
-    cancelled_by = source_notice
-
-    for target in parsed["cancellation_targets"]:
-        if target == source_notice:
-            by = source_notice
-        else:
-            by = cancelled_by or entry.get(
-                "subject",
-                "Unknown"
-            )
-
-        update_raspan_cancellation(
-            cache["raspan"],
-            target,
-            by
-        )
-
-    if (
-        source_notice
-        and not parsed["is_cancellation"]
-    ):
-        record = build_raspan_archive_record(
-            entry,
-            payload,
-            uid
-        )
-
-        existing_cancel = cache["raspan"]["cancellations"].get(
-            source_notice
-        )
-
-        if existing_cancel:
-            record["status"] = "cancelled"
-            record["cancelled_by"] = existing_cancel
-
-        cache["raspan"]["notices"][
-            source_notice
-        ] = record
-
-    elif (
-        source_notice
-        and parsed["is_cancellation"]
-        and source_notice not in cache["raspan"]["notices"]
-    ):
-        existing_cancel = cache["raspan"]["cancellations"].get(
-            source_notice
-        )
-
-        if existing_cancel:
-            cache["raspan"]["notices"][
-                source_notice
-            ] = build_raspan_archive_record(
-                entry,
-                payload,
-                uid
-            )
-
-            cache["raspan"]["notices"][
-                source_notice
-            ]["status"] = "cancelled"
-
-            cache["raspan"]["notices"][
-                source_notice
-            ]["cancelled_by"] = existing_cancel
-
-
-def sync_raspan_archive():
-    """
-    First run:
-        scans all messages from mot.gov.il,
-        finds Notice to Mariner messages,
-        builds the local archive.
-
-    Later runs:
-        only fetches messages with UID newer
-        than the last processed UID.
-    """
-
-    mail = None
-
+def email_date_iso(msg):
     try:
-        mail = connect_gmail()
-
-        last_uid = int(
-            cache.get(
-                "gmail_last_uid",
-                0
-            ) or 0
-        )
-
-        if not cache["raspan"].get(
-            "initialized",
-            False
-        ):
-            uids = get_raspan_uid_list(
-                mail
-            )
-
-            print(
-                f"Raspan initial sync: "
-                f"{len(uids)} Gmail messages from {SENDER_KEYWORD}"
-            )
-
-        else:
-            uids = get_raspan_uid_list(
-                mail,
-                after_uid=last_uid
-            )
-
-            print(
-                f"Raspan new messages: "
-                f"{len(uids)}"
-            )
-
-        newest_uid = last_uid
-
-        for uid in uids:
-            if uid > newest_uid:
-                newest_uid = uid
-
-            msg = fetch_header_by_uid(
-                mail,
-                uid
-            )
-
-            if not msg:
-                continue
-
-            from_header = decode_mime_words(
-                msg.get("From", "")
-            )
-
-            subject = decode_mime_words(
-                msg.get("Subject", "")
-            )
-
-            if (
-                SENDER_KEYWORD.lower()
-                not in from_header.lower()
-            ):
-                continue
-
-            if not subject_matches_notice(
-                subject
-            ):
-                continue
-
-            message_id = normalize_message_id(
-                msg
-            )
-
-            if not message_id:
-                continue
-
-            full_msg = fetch_email_by_uid(
-                mail,
-                uid
-            )
-
-            if not full_msg:
-                continue
-
-            entry = {
-                "msg": full_msg,
-                "id": message_id,
-                "from": from_header,
-                "subject": subject,
-            }
-
-            parsed = parse_raspan_email_entry(
-                entry,
-                uid
-            )
-
-            apply_raspan_email_to_archive(
-                parsed
-            )
-
-        cache["gmail_last_uid"] = newest_uid
-        cache["raspan"]["initialized"] = True
-        cache["gmail_initialized"] = True
-
-        save_cache(cache)
-
-        return True
-
-    except Exception as e:
-        print(
-            "Raspan sync error:",
-            e
-        )
-        raise
-
-    finally:
-        if mail is not None:
-            try:
-                mail.logout()
-            except Exception:
-                pass
-
-
-def get_active_raspan_records():
-    records = []
-
-    for notice_number, record in cache["raspan"]["notices"].items():
-        if not isinstance(record, dict):
-            continue
-
-        if record.get("status") == "cancelled":
-            continue
-
-        if not is_valid_date_active(
-            record.get("valid")
-        ):
-            continue
-
-        records.append(record)
-
-    def sort_key(record):
-        uid = record.get("uid")
-
-        try:
-            return int(uid)
-        except Exception:
-            return 0
-
-    records.sort(
-        key=sort_key
-    )
-
-    return records
-
-
-def fetch_raspan_messages_by_uids(uids):
-    if not uids:
-        return {}
-
-    mail = None
-    result_messages = {}
-
-    try:
-        mail = connect_gmail()
-
-        for uid in uids:
-            msg = fetch_email_by_uid(
-                mail,
-                uid
-            )
-
-            if not msg:
-                continue
-
-            entry = message_matches(
-                msg
-            )
-
-            if entry:
-                result_messages[
-                    int(uid)
-                ] = entry
-
-        return result_messages
-
-    finally:
-        if mail is not None:
-            try:
-                mail.logout()
-            except Exception:
-                pass
-
-
-def fetch_active_gov_entries():
-    sync_raspan_archive()
-
-    records = get_active_raspan_records()
-
-    if not records:
-        return []
-
-    uids = []
-
-    for record in records:
-        try:
-            uids.append(
-                int(record["uid"])
-            )
-        except Exception:
-            continue
-
-    messages = fetch_raspan_messages_by_uids(
-        uids
-    )
-
-    active_entries = []
-
-    for record in records:
-        try:
-            uid = int(record["uid"])
-        except Exception:
-            continue
-
-        entry = messages.get(uid)
-
-        if entry:
-            active_entries.append(
-                entry
-            )
-
-    return active_entries
-
-
-def fetch_latest_matching_email():
-    mail = connect_gmail()
-
-    result, data = mail.search(
-        None,
-        "ALL"
-    )
-
-    if result != "OK":
-        mail.logout()
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(msg.get("Date"))
+        return dt.astimezone(ISRAEL_TZ).date().isoformat()
+    except Exception:
         return None
 
-    ids = data[0].split()
 
-    if not ids:
-        mail.logout()
-        return None
-
-    tail_ids = ids[-TAIL_SCAN_LIMIT:]
-
-    for num in reversed(tail_ids):
-        result, msg_data = mail.fetch(
-            num,
-            "(RFC822)"
-        )
-
-        if (
-            result != "OK"
-            or not msg_data
-            or not msg_data[0]
-        ):
-            continue
-
-        raw_bytes = msg_data[0][1]
-
-        if not raw_bytes:
-            continue
-
-        msg = email.message_from_bytes(
-            raw_bytes
-        )
-
-        entry = message_matches(
-            msg
-        )
-
-        if entry:
-            mail.logout()
-            return entry
-
-    mail.logout()
-    return None
-
-
-def fetch_recent_matching_emails():
-    mail = connect_gmail()
-
-    result, data = mail.search(
-        None,
-        "ALL"
-    )
-
-    if result != "OK":
-        mail.logout()
+def sync_raspan(notify_bot=None):
+    """Забирает новые письма, разбирает ИИ, обновляет архив. Можно звать из фона."""
+    if not RASPAN_SYNC_LOCK.acquire(blocking=False):
         return []
 
-    ids = data[0].split()
+    all_events = []
+    mail = None
+    aborted = False
+    try:
+        RASPAN_STATE["running"] = True
+        with RASPAN_LOCK:
+            db = raspan_db()
+            first_run = not db["initialized"]
+            last_uid = db["last_uid"]
+            retry = list(db["retry_uids"])
 
-    if not ids:
-        mail.logout()
-        return []
+        mail = connect_gmail()
+        uids = raspan_fetch_uids(mail, last_uid)
+        queue = sorted(set(uids) | set(int(u) for u in retry))
 
-    tail_ids = ids[-TAIL_SCAN_LIMIT:]
-    messages = []
+        RASPAN_STATE["done"] = 0
+        RASPAN_STATE["total"] = len(queue)
 
-    for num in reversed(tail_ids):
-        result, msg_data = mail.fetch(
-            num,
-            "(RFC822)"
-        )
+        for uid in queue:
+            msg = fetch_email_by_uid(mail, uid)
+            RASPAN_STATE["done"] += 1
+            if msg is None:
+                continue
 
-        if (
-            result != "OK"
-            or not msg_data
-            or not msg_data[0]
-        ):
-            continue
+            msg_id = normalize_message_id(msg) or f"uid{uid}"
+            from_header = decode_mime_words(msg.get("From", ""))
 
-        raw_bytes = msg_data[0][1]
+            with RASPAN_LOCK:
+                db = raspan_db()
+                seen = msg_id in db["emails"]
 
-        if not raw_bytes:
-            continue
+            if seen or SENDER_KEYWORD.lower() not in from_header.lower():
+                with RASPAN_LOCK:
+                    db = raspan_db()
+                    db["last_uid"] = max(db["last_uid"], uid)
+                    if uid in db["retry_uids"]:
+                        db["retry_uids"].remove(uid)
+                continue
 
-        msg = email.message_from_bytes(
-            raw_bytes
-        )
+            try:
+                subject, body, files, images, result = analyze_email(msg, uid)
+            except Exception as e:
+                no_key = "ANTHROPIC_API_KEY" in str(e)
+                with RASPAN_LOCK:
+                    db = raspan_db()
+                    db["last_error"] = f"{datetime.now(ISRAEL_TZ):%d.%m %H:%M} UID {uid}: {e}"
+                    attempts = db.setdefault("attempts", {})
+                    if not no_key:
+                        attempts[str(uid)] = attempts.get(str(uid), 0) + 1
+                    if attempts.get(str(uid), 0) < RASPAN_MAX_AI_ATTEMPTS:
+                        if uid not in db["retry_uids"]:
+                            db["retry_uids"].append(uid)
+                    else:
+                        if uid in db["retry_uids"]:
+                            db["retry_uids"].remove(uid)
+                        db.setdefault("failed_uids", []).append(uid)
+                    db["last_uid"] = max(db["last_uid"], uid)
+                raspan_save()
+                if no_key:
+                    aborted = True
+                    break
+                continue
 
-        entry = message_matches(
-            msg
-        )
-
-        if entry:
-            messages.append(
-                entry
-            )
-
-    mail.logout()
-    return messages
-
-
-def extract_docx(msg):
-    for part in msg.walk():
-        filename = part.get_filename()
-        filename = (
-            decode_mime_words(filename)
-            if filename
-            else ""
-        )
-
-        content_type = (
-            part.get_content_type()
-            or ""
-        ).lower()
-
-        if (
-            filename.lower().endswith(".docx")
-            or content_type
-            == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            or (
-                content_type
-                == "application/octet-stream"
-                and filename.lower().endswith(".docx")
-            )
-        ):
-            file_bytes = part.get_payload(
-                decode=True
-            )
-
-            if file_bytes:
-                return file_bytes
-
-    return None
-
-
-def extract_pdf(msg):
-    for part in msg.walk():
-        filename = part.get_filename()
-
-        filename = (
-            decode_mime_words(filename)
-            if filename
-            else ""
-        )
-
-        content_type = (
-            part.get_content_type()
-            or ""
-        ).lower()
-
-        disposition = str(
-            part.get(
-                "Content-Disposition",
-                ""
-            )
-        ).lower()
-
-        is_pdf = (
-            filename.lower().endswith(".pdf")
-            or "pdf" in content_type
-            or (
-                "attachment" in disposition
-                and ".pdf" in filename.lower()
-            )
-        )
-
-        if is_pdf:
-            file_bytes = part.get_payload(
-                decode=True
-            )
-
-            if file_bytes:
-                return (
-                    file_bytes,
-                    filename or "attachment.pdf"
+            with RASPAN_LOCK:
+                db = raspan_db()
+                events = ingest_result(
+                    db, uid, msg_id, subject, body, files, images, result,
+                    email_date_iso(msg),
                 )
+                db["last_uid"] = max(db["last_uid"], uid)
+                if uid in db["retry_uids"]:
+                    db["retry_uids"].remove(uid)
+            raspan_save()
 
-    return None, None
+            if not first_run:
+                all_events.extend(events)
 
+        with RASPAN_LOCK:
+            db = raspan_db()
+            if not aborted:
+                db["initialized"] = True
+            db["last_sync"] = datetime.now(ISRAEL_TZ).strftime("%d.%m.%Y %H:%M")
+        raspan_save()
 
-def send_pdf_bytes(
-    bot,
-    chat_id,
-    pdf_bytes,
-    pdf_name
-):
-    bio = BytesIO(pdf_bytes)
-    bio.name = pdf_name or "attachment.pdf"
-    bio.seek(0)
+    finally:
+        RASPAN_STATE["running"] = False
+        try:
+            if mail is not None:
+                mail.logout()
+        except Exception:
+            pass
+        RASPAN_SYNC_LOCK.release()
 
-    bot.send_document(
-        chat_id=chat_id,
-        document=bio
-    )
+    if notify_bot is not None and all_events:
+        notify_events(notify_bot, all_events)
 
-
-def extract_payload_from_entry(entry):
-    msg = entry["msg"]
-
-    file_bytes = extract_docx(
-        msg
-    )
-
-    if not file_bytes:
-        return None
-
-    text = read_docx(
-        file_bytes
-    )
-
-    return extract_notice(
-        text
-    )
+    return all_events
 
 
-def process_entry(
-    bot,
-    chat_id,
-    entry
-):
-    msg = entry["msg"]
+# ---------- sending ----------
+def build_notice_message(key, rec):
+    status = notice_status(rec)
+    icon = STATUS_ICON.get(status, "")
+    number = rec.get("number_key") or key
 
-    text_sent = False
-    pdf_sent = False
+    lines = [
+        f"{icon} <b>Notice to mariner No:</b> {html_escape(number)}",
+    ]
+    if rec.get("title"):
+        lines.append(f"<b>{html_escape(rec['title'])}</b>")
+    lines.append(f"<b>Start:</b> {html_escape(fmt_date(rec.get('start_date')) or 'Not stated')}")
+    lines.append(f"<b>Valid:</b> {html_escape(validity_text(rec))}")
 
-    file_bytes = extract_docx(
-        msg
-    )
+    if status == "cancelled":
+        by = rec.get("cancelled_by") or "manually"
+        lines.append(f"<b>Cancelled by:</b> {html_escape(by)}")
+    if status == "upcoming":
+        lines.append("<i>Not started yet</i>")
+    if rec.get("doubts"):
+        lines.append(f"⚠️ <i>{html_escape(rec['doubts'])}</i>")
 
-    if file_bytes:
-        text = read_docx(
-            file_bytes
-        )
+    return "\n".join(lines) + "\n\n" + add_coordinate_links(rec.get("text") or "")
 
-        payload = extract_notice(
-            text
-        )
 
-        message = build_message(
-            payload
-        )
+def send_html(bot, chat_id, text):
+    for chunk in split_html_message(text):
+        try:
+            bot.send_message(chat_id=chat_id, text=chunk, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception:
+            plain = re.sub(r"<[^>]+>", "", chunk)
+            bot.send_message(chat_id=chat_id, text=html.unescape(plain), disable_web_page_preview=True)
 
-        for chunk in split_html_message(
-            message
-        ):
-            bot.send_message(
-                chat_id=chat_id,
-                text=chunk,
-                parse_mode="HTML",
-                disable_web_page_preview=True
-            )
 
-        text_sent = True
+def send_stored_file(bot, chat_id, item, as_photo=False):
+    """Шлёт файл; после первой отправки запоминает file_id Телеграма."""
+    file_id = item.get("photo_id" if as_photo else "file_id")
+    try:
+        if file_id:
+            if as_photo:
+                bot.send_photo(chat_id=chat_id, photo=file_id)
+            else:
+                bot.send_document(chat_id=chat_id, document=file_id)
+            return True
+    except Exception:
+        pass
 
-    pdf_bytes, pdf_name = extract_pdf(
-        msg
-    )
-
-    if pdf_bytes:
-        send_pdf_bytes(
-            bot,
-            chat_id,
-            pdf_bytes,
-            pdf_name
-        )
-
-        pdf_sent = True
-
-    if not text_sent and not pdf_sent:
-        bot.send_message(
-            chat_id=chat_id,
-            text="DOCX attachment not found."
-        )
+    path = item.get("path")
+    if not path or not os.path.exists(path):
         return False
 
+    with open(path, "rb") as fh:
+        if as_photo:
+            m = bot.send_photo(chat_id=chat_id, photo=fh)
+            if m and m.photo:
+                item["photo_id"] = m.photo[-1].file_id
+        else:
+            bio = BytesIO(fh.read())
+            bio.name = item.get("name") or os.path.basename(path)
+            m = bot.send_document(chat_id=chat_id, document=bio)
+            if m and m.document:
+                item["file_id"] = m.document.file_id
     return True
+
+
+def send_notice(bot, chat_id, key, rec):
+    send_html(bot, chat_id, build_notice_message(key, rec))
+
+    sent_map = False
+    for item in rec.get("maps") or []:
+        try:
+            sent_map = send_stored_file(bot, chat_id, item, as_photo=True) or sent_map
+        except Exception:
+            pass
+
+    if not sent_map:
+        # карты в PDF нет - рисуем по координатам из текста
+        send_coords_map(bot, chat_id, rec.get("text") or "")
+
+    for item in rec.get("files") or []:
+        try:
+            send_stored_file(bot, chat_id, item)
+        except Exception:
+            pass
+
+
+def sort_key(item):
+    key, rec = item
+    nk = rec.get("number_key") or key
+    try:
+        num, year = nk.split("/")
+        return (int(year[:4]), int(num), key)
+    except Exception:
+        return (0, 0, key)
+
+
+def active_notices():
+    with RASPAN_LOCK:
+        db = raspan_db()
+        items = [
+            (k, r) for k, r in db["notices"].items()
+            if notice_status(r) in ("active", "open", "upcoming")
+        ]
+    return sorted(items, key=sort_key)
+
+
+def find_notices(number_key):
+    with RASPAN_LOCK:
+        db = raspan_db()
+        return sorted(
+            [(k, r) for k, r in db["notices"].items() if r.get("number_key") == number_key],
+            key=sort_key,
+        )
+
+
+def remember_subscriber(chat_id):
+    with RASPAN_LOCK:
+        db = raspan_db()
+        if chat_id not in db["subscribers"] and chat_id not in db.setdefault("unsubscribed", []):
+            db["subscribers"].append(chat_id)
+            raspan_save()
+
+
+def notify_events(bot, events):
+    with RASPAN_LOCK:
+        db = raspan_db()
+        subs = list(db["subscribers"])
+        notices = db["notices"]
+        prepared = []
+        for kind, key in events:
+            rec = notices.get(key)
+            if rec:
+                prepared.append((kind, key, rec))
+
+    for chat_id in subs:
+        for kind, key, rec in prepared:
+            try:
+                number = rec.get("number_key") or key
+                if kind == "cancelled":
+                    bot.send_message(
+                        chat_id=chat_id,
+                        text=f"❌ NTM {number} cancelled by {rec.get('cancelled_by')}\n{rec.get('title') or ''}".strip(),
+                    )
+                elif kind == "updated":
+                    bot.send_message(chat_id=chat_id, text=f"✏️ NTM {number} corrected")
+                    send_notice(bot, chat_id, key, rec)
+                else:
+                    bot.send_message(chat_id=chat_id, text=f"🆕 New NTM {number}")
+                    send_notice(bot, chat_id, key, rec)
+            except Exception:
+                continue
+
+    raspan_save()  # file_id после отправки
+
+
+def raspan_button(update, context):
+    chat_id = update.message.chat.id
+    remember_subscriber(chat_id)
+
+    with RASPAN_LOCK:
+        db = raspan_db()
+        initialized = db["initialized"]
+
+    if not initialized:
+        if not ANTHROPIC_API_KEY:
+            update.message.reply_text("Raspan: ANTHROPIC_API_KEY is not set in Railway.")
+            return
+        if RASPAN_STATE["running"]:
+            update.message.reply_text(
+                f"Building the archive for the first time: {RASPAN_STATE['done']} of {RASPAN_STATE['total']} e-mails. Try again in a few minutes."
+            )
+        else:
+            update.message.reply_text("Building the archive for the first time. Try again in a few minutes.")
+            context.job_queue.run_once(lambda ctx: sync_raspan(), 1)
+        return
+
+    items = active_notices()
+    if not items:
+        update.message.reply_text("No active notices")
+        return
+
+    for key, rec in items:
+        try:
+            send_notice(context.bot, chat_id, key, rec)
+        except Exception as e:
+            update.message.reply_text(f"Error sending {key}: {e}")
+
+    raspan_save()
+
+
+def is_admin(update):
+    if not ADMIN_IDS:
+        return True
+    return str(update.effective_user.id) in ADMIN_IDS
+
+
+def cmd_archive(update, context):
+    with RASPAN_LOCK:
+        db = raspan_db()
+        items = sorted(db["notices"].items(), key=sort_key, reverse=True)
+        last_sync = db.get("last_sync")
+        last_error = db.get("last_error")
+        retry = list(db.get("retry_uids") or [])
+
+    lines = []
+    for key, rec in items:
+        status = notice_status(rec)
+        icon = STATUS_ICON.get(status, "")
+        number = rec.get("number_key") or key
+        title = rec.get("title") or ""
+        if status == "cancelled":
+            tail = f"cancelled by {rec.get('cancelled_by') or 'hand'}"
+        elif status == "cancellation":
+            tail = "cancellation notice"
+        elif status == "expired":
+            tail = f"expired {fmt_date(rec.get('end_date'))}"
+        else:
+            tail = validity_text(rec)
+        warn = " ⚠️" if rec.get("doubts") else ""
+        lines.append(f"{icon} {number} · {title} · {tail}{warn}")
+
+    footer = [f"\nLast mail check: {last_sync or 'never'}"]
+    if retry:
+        footer.append(f"Waiting for retry: {len(retry)} e-mail(s)")
+    if last_error:
+        footer.append(f"Last error: {last_error}")
+
+    text = "\n".join(lines) if lines else "Archive is empty"
+    text += "\n" + "\n".join(footer)
+
+    for chunk in split_plain_message(text, limit=4000):
+        update.message.reply_text(chunk, disable_web_page_preview=True)
+
+
+def cmd_notice(update, context):
+    key = parse_user_notice_key(" ".join(context.args or []))
+    if not key:
+        update.message.reply_text("Usage: /notice 45/26")
+        return
+    found = find_notices(key)
+    if not found:
+        update.message.reply_text(f"{key} not found in archive")
+        return
+    for k, rec in found:
+        send_notice(context.bot, update.message.chat.id, k, rec)
+    raspan_save()
+
+
+def set_manual(update, context, value):
+    if not is_admin(update):
+        update.message.reply_text("Not allowed")
+        return
+    key = parse_user_notice_key(" ".join(context.args or []))
+    if not key:
+        update.message.reply_text("Usage: /cancel 45/26  or  /restore 45/26")
+        return
+    with RASPAN_LOCK:
+        db = raspan_db()
+        hits = [r for r in db["notices"].values() if r.get("number_key") == key]
+        for rec in hits:
+            rec["manual"] = value
+    if not hits:
+        update.message.reply_text(f"{key} not found in archive")
+        return
+    raspan_save()
+    word = "cancelled" if value == "cancelled" else "restored (shown as active)"
+    update.message.reply_text(f"{key} {word}")
+
+
+def cmd_cancel(update, context):
+    set_manual(update, context, "cancelled")
+
+
+def cmd_restore(update, context):
+    set_manual(update, context, "active")
+
+
+def cmd_auto(update, context):
+    """Снять ручную пометку, вернуть автоматический статус."""
+    set_manual(update, context, None)
+
+
+def cmd_check(update, context):
+    if RASPAN_STATE["running"]:
+        update.message.reply_text(
+            f"Mail check is already running: {RASPAN_STATE['done']} of {RASPAN_STATE['total']}"
+        )
+        return
+    update.message.reply_text("Checking mail…")
+    bot = context.bot
+    chat_id = update.message.chat.id
+
+    def job(ctx):
+        try:
+            events = sync_raspan(notify_bot=bot)
+            new = sum(1 for e in events if e[0] in ("new", "updated"))
+            canc = sum(1 for e in events if e[0] == "cancelled")
+            bot.send_message(chat_id=chat_id, text=f"Mail checked. New/corrected: {new}, cancelled: {canc}")
+        except Exception as e:
+            bot.send_message(chat_id=chat_id, text=f"Mail check error: {e}")
+
+    context.job_queue.run_once(job, 1)
+
+
+def cmd_alerts_on(update, context):
+    chat_id = update.message.chat.id
+    with RASPAN_LOCK:
+        db = raspan_db()
+        uns = db.setdefault("unsubscribed", [])
+        if chat_id in uns:
+            uns.remove(chat_id)
+        if chat_id not in db["subscribers"]:
+            db["subscribers"].append(chat_id)
+    raspan_save()
+    update.message.reply_text("Alerts on: new and cancelled notices will be sent here")
+
+
+def cmd_alerts_off(update, context):
+    chat_id = update.message.chat.id
+    with RASPAN_LOCK:
+        db = raspan_db()
+        if chat_id in db["subscribers"]:
+            db["subscribers"].remove(chat_id)
+        uns = db.setdefault("unsubscribed", [])
+        if chat_id not in uns:
+            uns.append(chat_id)
+    raspan_save()
+    update.message.reply_text("Alerts off")
+
+
+def cmd_myid(update, context):
+    update.message.reply_text(f"Your Telegram id: {update.effective_user.id}")
+
+
+def raspan_background_job(context):
+    try:
+        sync_raspan(notify_bot=context.bot)
+    except Exception as e:
+        with RASPAN_LOCK:
+            raspan_db()["last_error"] = f"{datetime.now(ISRAEL_TZ):%d.%m %H:%M} {e}"
+        raspan_save()
 
 
 # ---------------- SEALAGOM / NAVAREA III ----------------
@@ -3233,7 +3279,347 @@ def process_navarea_entry(
             disable_web_page_preview=True
         )
 
+    send_coords_map(bot, chat_id, entry.get("text") or "")
+
     return True
+
+
+# ---------------- MAPS FROM COORDINATES ----------------
+# Рисует картинку-карту по координатам из текста (Navarea и Raspan без карты в PDF).
+# Подложка - тайлы OpenStreetMap, кешируются на диске.
+
+MAP_SIZE = 900
+MAP_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+MAP_TILE_UA = "NavtexIsraelBot/1.0 (Telegram bot for skippers)"
+MAP_TILES_DIR = os.path.join(DATA_DIR, "tiles")
+MAP_CACHE_DIR = os.path.join(DATA_DIR, "maps")
+MAP_LAT_RANGE = (20.0, 46.0)
+MAP_LON_RANGE = (10.0, 45.0)
+
+_COORD_PATTERNS = None
+
+
+def _coord_patterns():
+    global _COORD_PATTERNS
+    if _COORD_PATTERNS is not None:
+        return _COORD_PATTERNS
+
+    nb = r'(?<![\d.])'               # не середина другого числа
+    deg_sep = r'(?:\s*[°º]\s*|\s+)'  # между градусами и минутами
+    min_sep = r'(?:\s*[\'′]\s*|\s+)'  # между минутами и секундами
+    pair_sep = r'[\s,;/:|\-–—]*'
+
+    p_latn_longe = re.compile(
+        nb + r'(?P<lat_deg>\d{1,2})\s+(?P<lat_min>\d{2})\s+(?P<lat_sec>\d{2}(?:\.\d+)?)\s*N?\s+'
+        r'(?P<lon_deg>\d{3})\s+(?P<lon_min>\d{2})\s+(?P<lon_sec>\d{2}(?:\.\d+)?)\s*E?(?![\d.])',
+        re.I
+    )
+    p_dms = re.compile(
+        nb + r'(?P<lat_deg>\d{1,2})' + deg_sep + r'(?P<lat_min>\d{1,2})' + min_sep +
+        r'(?P<lat_sec>\d{1,2}(?:\.\d+)?)\s*(?:["″])?\s*(?P<lat_dir>[NS])' + pair_sep +
+        r'(?P<lon_deg>\d{1,3})' + deg_sep + r'(?P<lon_min>\d{1,2})' + min_sep +
+        r'(?P<lon_sec>\d{1,2}(?:\.\d+)?)\s*(?:["″])?\s*(?P<lon_dir>[EW])',
+        re.I
+    )
+    p_dm = re.compile(
+        nb + r'(?P<lat_deg>\d{1,2})(?:\s*[°º]\s*|\s*[-–—:/,]\s*|\s+)(?P<lat_min>\d{1,2}(?:\.\d+)?)\s*[\'′]?\s*'
+        r'(?P<lat_dir>[NS])' + pair_sep +
+        r'(?P<lon_deg>\d{1,3})(?:\s*[°º]\s*|\s*[-–—:/,]\s*|\s+)(?P<lon_min>\d{1,2}(?:\.\d+)?)\s*[\'′]?\s*'
+        r'(?P<lon_dir>[EW])',
+        re.I
+    )
+    p_compact = re.compile(
+        nb + r'(?P<lat_deg>\d{2})(?P<lat_min>\d{2}(?:\.\d+)?)\s*(?P<lat_dir>[NS])' + pair_sep +
+        r'(?P<lon_deg>\d{3})(?P<lon_min>\d{2}(?:\.\d+)?)\s*(?P<lon_dir>[EW])',
+        re.I
+    )
+    p_decimal = re.compile(
+        nb + r'(?P<lat>\d{1,2}\.\d+)\s*[°º]?\s*(?P<lat_dir>[NS])' + pair_sep +
+        r'(?P<lon>\d{1,3}\.\d+)\s*[°º]?\s*(?P<lon_dir>[EW])',
+        re.I
+    )
+
+    def f_latn_longe(m):
+        return (
+            dms_to_decimal(m["lat_deg"], m["lat_min"], m["lat_sec"], "N"),
+            dms_to_decimal(m["lon_deg"], m["lon_min"], m["lon_sec"], "E"),
+        )
+
+    def f_dms(m):
+        return (
+            dms_to_decimal(m["lat_deg"], m["lat_min"], m["lat_sec"], m["lat_dir"]),
+            dms_to_decimal(m["lon_deg"], m["lon_min"], m["lon_sec"], m["lon_dir"]),
+        )
+
+    def f_dm(m):
+        return (
+            dm_to_decimal(m["lat_deg"], m["lat_min"], m["lat_dir"]),
+            dm_to_decimal(m["lon_deg"], m["lon_min"], m["lon_dir"]),
+        )
+
+    def f_decimal(m):
+        return (
+            decimal_signed(m["lat"], m["lat_dir"]),
+            decimal_signed(m["lon"], m["lon_dir"]),
+        )
+
+    _COORD_PATTERNS = [
+        (p_dms, f_dms),
+        (p_latn_longe, f_latn_longe),
+        (p_dm, f_dm),
+        (p_compact, f_dm),
+        (p_decimal, f_decimal),
+    ]
+    return _COORD_PATTERNS
+
+
+def coord_spans(text):
+    """[(start, end, lat, lon)] без пересечений, по порядку в тексте."""
+    found = []
+    for prio, (pattern, conv) in enumerate(_coord_patterns()):
+        for m in pattern.finditer(text or ""):
+            try:
+                lat, lon = conv(m)
+            except Exception:
+                continue
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                continue
+            found.append((m.start(), m.end(), prio, lat, lon))
+
+    found.sort(key=lambda x: (x[0], x[2], -(x[1] - x[0])))
+    out = []
+    last_end = -1
+    for start, end, prio, lat, lon in found:
+        if start < last_end:
+            continue
+        out.append((start, end, lat, lon))
+        last_end = end
+    return out
+
+
+def coords_in_order(text):
+    """Координаты в том порядке, в каком они идут в тексте."""
+    return [(lat, lon) for _, _, lat, lon in coord_spans(text)]
+
+
+def coordinate_groups(text):
+    """Делит координаты на группы: строка без координат между ними начинает новую группу
+    (например, 'Tamar' ... 'Leviathan' или заголовок новой таблицы)."""
+    groups = []
+    current = []
+    for line in (text or "").splitlines():
+        pts = [
+            p for p in coords_in_order(line)
+            if MAP_LAT_RANGE[0] <= p[0] <= MAP_LAT_RANGE[1]
+            and MAP_LON_RANGE[0] <= p[1] <= MAP_LON_RANGE[1]
+        ]
+        if pts:
+            for p in pts:
+                if not current or current[-1] != p:
+                    current.append(p)
+        elif line.strip() and current:
+            groups.append(current)
+            current = []
+    if current:
+        groups.append(current)
+    return groups
+
+
+def guess_shape(text, n_points):
+    t = (text or "").lower()
+    if n_points <= 1:
+        return "point"
+    if n_points == 2:
+        return "line"
+    if re.search(r"\b(along|dotted line|cable|route|track|towing|tow)\b", t):
+        return "line"
+    if re.search(r"\b(area|bounded|within|confines|polygon|zone|region|box)\b", t):
+        return "polygon"
+    if re.search(r"\b(line|pipe ?line)\b", t):
+        return "line"
+    return "polygon"
+
+
+def _lonlat_to_px(lat, lon, z):
+    n = 256 * (2 ** z)
+    x = (lon + 180.0) / 360.0 * n
+    lat_r = math.radians(max(-85.0, min(85.0, lat)))
+    y = (1 - math.log(math.tan(lat_r) + 1 / math.cos(lat_r)) / math.pi) / 2 * n
+    return x, y
+
+
+def _get_tile(z, x, y):
+    n = 2 ** z
+    x %= n
+    if y < 0 or y >= n:
+        return None
+    path = os.path.join(MAP_TILES_DIR, str(z), str(x), f"{y}.png")
+    if os.path.exists(path):
+        try:
+            return Image.open(path).convert("RGB")
+        except Exception:
+            pass
+    try:
+        r = requests.get(
+            MAP_TILE_URL.format(z=z, x=x, y=y),
+            headers={"User-Agent": MAP_TILE_UA},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return None
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(r.content)
+        return Image.open(BytesIO(r.content)).convert("RGB")
+    except Exception:
+        return None
+
+
+def _font(size):
+    try:
+        from PIL import ImageFont
+        try:
+            return ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+        except Exception:
+            return ImageFont.load_default(size=size)
+    except Exception:
+        return None
+
+
+def render_coords_map(groups, shape_hint_text=""):
+    """groups: список групп точек [(lat, lon), ...]. Возвращает JPEG bytes или None."""
+    if Image is None:
+        return None
+    from PIL import ImageDraw
+
+    pts = [p for g in groups for p in g]
+    if not pts:
+        return None
+
+    lat_min = min(p[0] for p in pts)
+    lat_max = max(p[0] for p in pts)
+    lon_min = min(p[1] for p in pts)
+    lon_max = max(p[1] for p in pts)
+
+    # минимальный размер вида, чтобы был виден берег вокруг
+    min_span = 0.25
+    if lat_max - lat_min < min_span:
+        c = (lat_max + lat_min) / 2
+        lat_min, lat_max = c - min_span / 2, c + min_span / 2
+    if lon_max - lon_min < min_span:
+        c = (lon_max + lon_min) / 2
+        lon_min, lon_max = c - min_span / 2, c + min_span / 2
+
+    size = MAP_SIZE
+    margin = 0.15
+    zoom = 3
+    for z in range(13, 2, -1):
+        x0, y1 = _lonlat_to_px(lat_min, lon_min, z)
+        x1, y0 = _lonlat_to_px(lat_max, lon_max, z)
+        if (x1 - x0) <= size * (1 - 2 * margin) and (y1 - y0) <= size * (1 - 2 * margin):
+            zoom = z
+            break
+
+    ax, ay1 = _lonlat_to_px(lat_min, lon_min, zoom)
+    bx, by0 = _lonlat_to_px(lat_max, lon_max, zoom)
+    cx, cy = (ax + bx) / 2, (ay1 + by0) / 2
+    left, top = cx - size / 2, cy - size / 2
+
+    canvas = Image.new("RGB", (size, size), (170, 211, 223))
+    tiles_ok = 0
+    for tx in range(int(left // 256), int((left + size) // 256) + 1):
+        for ty in range(int(top // 256), int((top + size) // 256) + 1):
+            tile = _get_tile(zoom, tx, ty)
+            if tile is not None:
+                canvas.paste(tile, (int(tx * 256 - left), int(ty * 256 - top)))
+                tiles_ok += 1
+
+    def px(p):
+        x, y = _lonlat_to_px(p[0], p[1], zoom)
+        return (x - left, y - top)
+
+    overlay = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    red = (220, 30, 30)
+
+    for g in groups:
+        shape = guess_shape(shape_hint_text, len(g))
+        xy = [px(p) for p in g]
+        if shape == "polygon" and len(xy) >= 3:
+            od.polygon(xy, fill=red + (70,))
+            od.line(xy + [xy[0]], fill=red + (255,), width=4)
+        elif len(xy) >= 2:
+            od.line(xy, fill=red + (255,), width=4)
+
+    canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+    d = ImageDraw.Draw(canvas)
+    font = _font(18)
+    small = _font(14)
+
+    label = sum(len(g) for g in groups) <= 40
+    for g in groups:
+        for i, p in enumerate(g, start=1):
+            x, y = px(p)
+            r = 7 if len(g) == 1 else 5
+            d.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255), outline=red, width=3)
+            if label and len(g) > 1:
+                d.text((x + 8, y - 22), str(i), fill=(0, 0, 0), font=font, stroke_width=3, stroke_fill=(255, 255, 255))
+
+    note = "© OpenStreetMap contributors" if tiles_ok else "Map tiles unavailable"
+    d.rectangle((0, size - 22, size, size), fill=(255, 255, 255))
+    d.text((6, size - 20), note + " · not for navigation", fill=(60, 60, 60), font=small)
+
+    bio = BytesIO()
+    canvas.save(bio, format="JPEG", quality=85)
+    return bio.getvalue(), tiles_ok > 0
+
+
+def coords_map_for_text(text, cache_name=None):
+    """Путь к картинке-карте для текста или None. Готовые картинки кешируются."""
+    groups = coordinate_groups(text)
+    if not groups:
+        return None
+
+    import hashlib
+    digest = hashlib.sha1(
+        json.dumps(groups).encode() + (text or "").encode("utf-8", "ignore")
+    ).hexdigest()[:16]
+    name = safe_name(cache_name or digest, 60) + ".jpg"
+    path = os.path.join(MAP_CACHE_DIR, name)
+    if os.path.exists(path):
+        return path
+
+    res = render_coords_map(groups, text)
+    if not res:
+        return None
+    data, tiles_ok = res
+    if not tiles_ok:
+        # без подложки не кешируем - в следующий раз попробуем снова
+        tmp = os.path.join(MAP_CACHE_DIR, "_tmp_" + name)
+        os.makedirs(MAP_CACHE_DIR, exist_ok=True)
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        return tmp
+
+    os.makedirs(MAP_CACHE_DIR, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return path
+
+
+def send_coords_map(bot, chat_id, text, cache_name=None):
+    try:
+        path = coords_map_for_text(text, cache_name)
+    except Exception:
+        path = None
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as fh:
+            bot.send_photo(chat_id=chat_id, photo=fh)
+        return True
+    except Exception:
+        return False
 
 
 # ---------------- WEATHER / GOV / NAVAREA BUTTONS ----------------
@@ -3246,46 +3632,12 @@ def handle_weather_button(
     ).strip()
 
     if text == GOV_BUTTON:
-        with MAIL_LOCK:
-            try:
-                active_entries = (
-                    fetch_active_gov_entries()
-                )
-
-                if not active_entries:
-                    update.message.reply_text(
-                        "No messages"
-                    )
-                    return
-
-                sent_any = False
-
-                for entry in active_entries:
-                    ok = process_entry(
-                        context.bot,
-                        update.message.chat.id,
-                        entry
-                    )
-
-                    if ok:
-                        if entry["id"] not in cache["gmail"]:
-                            cache["gmail"].append(
-                                entry["id"]
-                            )
-                            save_cache(cache)
-
-                        sent_any = True
-
-                if not sent_any:
-                    update.message.reply_text(
-                        "No messages"
-                    )
-
-            except Exception as e:
-                update.message.reply_text(
-                    f"GOV.IL error: {e}"
-                )
-
+        try:
+            raspan_button(update, context)
+        except Exception as e:
+            update.message.reply_text(
+                f"Raspan error: {e}"
+            )
         return
 
     if text == NAVAREA_BUTTON:
@@ -3344,6 +3696,10 @@ def handle_weather_button(
 
         return
 
+    # Кнопки погоды работают, только если они включены (SHOW_LIVE_WEATHER)
+    if not SHOW_LIVE_WEATHER:
+        return
+
     if text in CAMERI_BUOY_LOCATIONS:
         try:
             msg = build_cameri_buoy_message(
@@ -3390,6 +3746,7 @@ def handle_weather_button(
 
 # ---------------- COMMANDS ----------------
 def start(update, context):
+    remember_subscriber(update.message.chat.id)
     update.message.reply_text(
         "Bot started",
         reply_markup=get_main_keyboard()
@@ -3397,36 +3754,42 @@ def start(update, context):
 
 
 def startbot(update, context):
+    remember_subscriber(update.message.chat.id)
     update.message.reply_text(
         "Bot started",
         reply_markup=get_main_keyboard()
     )
 
 
-def checkgovil(update, context):
-    with MAIL_LOCK:
-        latest = fetch_latest_matching_email()
+def last_raspan(update, context):
+    """Последнее пришедшее извещение (по времени письма), в любом статусе."""
+    remember_subscriber(update.message.chat.id)
 
-        if not latest:
+    with RASPAN_LOCK:
+        db = raspan_db()
+        items = list(db["notices"].items())
+        last_sync = db.get("last_sync")
+        initialized = db["initialized"]
+
+    if not items:
+        if not initialized and RASPAN_STATE["running"]:
             update.message.reply_text(
-                "No messages"
+                f"Building the archive: {RASPAN_STATE['done']} of {RASPAN_STATE['total']} e-mails. Try again in a few minutes."
             )
-            return
+        else:
+            update.message.reply_text("No messages")
+        return
 
-        ok = process_entry(
-            context.bot,
-            update.message.chat.id,
-            latest
-        )
+    key, rec = max(items, key=lambda kv: (int(kv[1].get("uid") or 0), sort_key(kv)))
+    update.message.reply_text(
+        f"Last e-mail received: {fmt_date(rec.get('email_date')) or '?'} · last mail check: {last_sync or 'never'}"
+    )
+    send_notice(context.bot, update.message.chat.id, key, rec)
+    raspan_save()
 
-        if latest["id"] not in cache["gmail"]:
-            cache["gmail"].append(
-                latest["id"]
-            )
-            save_cache(cache)
 
-        if not ok:
-            return
+def checkgovil(update, context):
+    last_raspan(update, context)
 
 
 def testbot(update, context):
@@ -3445,39 +3808,44 @@ def main():
 
     dp = updater.dispatcher
 
-    dp.add_handler(
-        CommandHandler(
-            "start",
-            start
-        )
-    )
+    commands = [
+        ("start", start),
+        ("startbot", startbot),
+        ("checkgovil", checkgovil),
+        ("testbot", testbot),
+        ("archive", cmd_archive),
+        ("notice", cmd_notice),
+        ("cancel", cmd_cancel),
+        ("restore", cmd_restore),
+        ("auto", cmd_auto),
+        ("check", cmd_check),
+        ("alerts_on", cmd_alerts_on),
+        ("alerts_off", cmd_alerts_off),
+        ("myid", cmd_myid),
+    ]
 
-    dp.add_handler(
-        CommandHandler(
-            "startbot",
-            startbot
+    for name, func in commands:
+        dp.add_handler(
+            CommandHandler(
+                name,
+                func,
+                run_async=True
+            )
         )
-    )
-
-    dp.add_handler(
-        CommandHandler(
-            "checkgovil",
-            checkgovil
-        )
-    )
-
-    dp.add_handler(
-        CommandHandler(
-            "testbot",
-            testbot
-        )
-    )
 
     dp.add_handler(
         MessageHandler(
             Filters.text & ~Filters.command,
-            handle_weather_button
+            handle_weather_button,
+            run_async=True
         )
+    )
+
+    # фоновая проверка почты Raspan
+    updater.job_queue.run_repeating(
+        raspan_background_job,
+        interval=RASPAN_CHECK_MINUTES * 60,
+        first=20
     )
 
     updater.start_polling()

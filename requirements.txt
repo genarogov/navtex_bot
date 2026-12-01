@@ -5,3 +5,5 @@ feedparser
 folium
 python-docx
 pdf2image
+pypdfium2
+Pillow
