@@ -2044,27 +2044,14 @@ def email_attachments(msg):
 
 
 def read_docx_full(file_bytes):
-    """Текст docx: колонтитулы, абзацы и таблицы."""
+    """Текст docx в том порядке, как в документе: абзацы и таблицы вперемешку."""
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
     doc = Document(BytesIO(file_bytes))
     lines = []
 
-    for section in doc.sections:
-        for p in section.header.paragraphs:
-            t = p.text.strip()
-            if t:
-                lines.append(t)
-        for table in section.header.tables:
-            for row in table.rows:
-                cells = [c.text.strip() for c in row.cells if c.text.strip()]
-                if cells:
-                    lines.append(" | ".join(cells))
-
-    for p in doc.paragraphs:
-        t = p.text.strip()
-        if t:
-            lines.append(t)
-
-    for table in doc.tables:
+    def add_table(table):
         for row in table.rows:
             cells = []
             for cell in row.cells:
@@ -2075,6 +2062,23 @@ def read_docx_full(file_bytes):
                     cells.append(t)
             if cells:
                 lines.append(" | ".join(cells))
+
+    for section in doc.sections:
+        for p in section.header.paragraphs:
+            t = p.text.strip()
+            if t:
+                lines.append(t)
+        for table in section.header.tables:
+            add_table(table)
+
+    for child in doc.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            t = Paragraph(child, doc).text.strip()
+            if t:
+                lines.append(t)
+        elif tag == "tbl":
+            add_table(Table(child, doc))
 
     return "\n".join(lines)
 
@@ -2518,6 +2522,8 @@ def ingest_result(db, uid, msg_id, subject, body, files, images, result, email_d
         src = n.get("source_file")
         if src and src in by_name and by_name[src]["kind"] == "docx" and by_name[src].get("text"):
             text = body_from_docx(by_name[src]["text"])
+        else:
+            src = None
 
         record_key = key
         existing = db["notices"].get(key)
@@ -2543,6 +2549,8 @@ def ingest_result(db, uid, msg_id, subject, body, files, images, result, email_d
             "open_ended": bool(n.get("open_ended")),
             "doubts": n.get("doubts"),
             "text": text,
+            "source_file": src,
+            "text_version": 2,
             "files": stored_files,
             "maps": maps,
             "cancelled_by": None,
@@ -3049,6 +3057,116 @@ def cmd_myid(update, context):
     update.message.reply_text(f"Your Telegram id: {update.effective_user.id}")
 
 
+def docx_for_record(rec):
+    """Путь к docx, из которого взят текст извещения."""
+    docs = [f for f in rec.get("files") or [] if f.get("kind") == "docx" and os.path.exists(f.get("path") or "")]
+    if rec.get("source_file"):
+        for f in docs:
+            if f.get("name") == rec["source_file"]:
+                return f["path"]
+    if len(docs) == 1:
+        return docs[0]["path"]
+    try:
+        num, year = (rec.get("number_key") or "").split("/")
+        pat = re.compile(r"0*" + str(int(num)) + r"\s*[/\-]\s*(?:20)?" + year[2:])
+    except Exception:
+        return None
+    for f in docs:
+        try:
+            with open(f["path"], "rb") as fh:
+                if pat.search(read_docx_full(fh.read())):
+                    return f["path"]
+        except Exception:
+            continue
+    return None
+
+
+def migrate_docx_text_order():
+    """Один раз пересобирает текст извещений из сохранённых docx в правильном порядке (без ИИ)."""
+    changed = 0
+    with RASPAN_LOCK:
+        db = raspan_db()
+        for rec in db["notices"].values():
+            if rec.get("text_version") == 2:
+                continue
+            path = docx_for_record(rec)
+            if path:
+                try:
+                    with open(path, "rb") as fh:
+                        rec["text"] = body_from_docx(read_docx_full(fh.read()))
+                    rec["source_file"] = os.path.basename(path)
+                    changed += 1
+                except Exception:
+                    pass
+            rec["text_version"] = 2
+    if changed:
+        try:
+            for name in os.listdir(MAP_CACHE_DIR):
+                os.remove(os.path.join(MAP_CACHE_DIR, name))
+        except Exception:
+            pass
+    raspan_save()
+    return changed
+
+
+def reparse_uid(uid):
+    """Заново отдаёт одно письмо ИИ и обновляет архив (ручные пометки сохраняются)."""
+    mail = connect_gmail()
+    try:
+        msg = fetch_email_by_uid(mail, uid)
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+    if msg is None:
+        raise RuntimeError(f"e-mail UID {uid} not found")
+    msg_id = normalize_message_id(msg) or f"uid{uid}"
+    subject, body, files, images, result = analyze_email(msg, uid)
+    with RASPAN_LOCK:
+        db = raspan_db()
+        for rec in db["notices"].values():
+            if rec.get("uid") == uid:
+                rec["maps"] = []
+        events = ingest_result(db, uid, msg_id, subject, body, files, images, result, email_date_iso(msg))
+    raspan_save()
+    return events
+
+
+def cmd_reparse(update, context):
+    if not is_admin(update):
+        update.message.reply_text("Not allowed")
+        return
+    arg = " ".join(context.args or []).strip().lower()
+    with RASPAN_LOCK:
+        db = raspan_db()
+        if arg == "all":
+            uids = sorted({int(r.get("uid")) for r in db["notices"].values() if r.get("uid")})
+        else:
+            key = parse_user_notice_key(arg)
+            uids = sorted({int(r.get("uid")) for r in db["notices"].values() if key and r.get("number_key") == key and r.get("uid")})
+    if not uids:
+        update.message.reply_text("Usage: /reparse 59/26  or  /reparse all")
+        return
+    chat_id = update.message.chat.id
+    bot = context.bot
+    update.message.reply_text(f"Re-reading {len(uids)} e-mail(s) with AI…")
+
+    def job(ctx):
+        ok, bad = 0, 0
+        for uid in uids:
+            try:
+                reparse_uid(uid)
+                ok += 1
+            except Exception as e:
+                bad += 1
+                with RASPAN_LOCK:
+                    raspan_db()["last_error"] = f"{datetime.now(ISRAEL_TZ):%d.%m %H:%M} reparse UID {uid}: {e}"
+        bot.send_message(chat_id=chat_id, text=f"Done. Updated: {ok}, errors: {bad}")
+
+    context.job_queue.run_once(job, 1)
+
+
 def raspan_background_job(context):
     try:
         sync_raspan(notify_bot=context.bot)
@@ -3402,11 +3520,13 @@ def coords_in_order(text):
     return [(lat, lon) for _, _, lat, lon in coord_spans(text)]
 
 
-def coordinate_groups(text):
-    """Делит координаты на группы: строка без координат между ними начинает новую группу
-    (например, 'Tamar' ... 'Leviathan' или заголовок новой таблицы)."""
+def coordinate_groups_ctx(text):
+    """Группы координат и текст перед каждой группой (по нему понимаем: линия или район).
+    Строка без координат между точками начинает новую группу."""
     groups = []
     current = []
+    context = []
+    current_ctx = ""
     for line in (text or "").splitlines():
         pts = [
             p for p in coords_in_order(line)
@@ -3414,15 +3534,24 @@ def coordinate_groups(text):
             and MAP_LON_RANGE[0] <= p[1] <= MAP_LON_RANGE[1]
         ]
         if pts:
+            if not current:
+                current_ctx = " ".join(context[-2:])
             for p in pts:
                 if not current or current[-1] != p:
                     current.append(p)
-        elif line.strip() and current:
-            groups.append(current)
-            current = []
+        elif line.strip():
+            if current:
+                groups.append((current, current_ctx))
+                current = []
+                context = []
+            context.append(line.strip())
     if current:
-        groups.append(current)
+        groups.append((current, current_ctx))
     return groups
+
+
+def coordinate_groups(text):
+    return [g for g, _ in coordinate_groups_ctx(text)]
 
 
 def guess_shape(text, n_points):
@@ -3486,7 +3615,7 @@ def _font(size):
         return None
 
 
-def render_coords_map(groups, shape_hint_text=""):
+def render_coords_map(groups, shape_hint_text="", contexts=None):
     """groups: список групп точек [(lat, lon), ...]. Возвращает JPEG bytes или None."""
     if Image is None:
         return None
@@ -3542,8 +3671,9 @@ def render_coords_map(groups, shape_hint_text=""):
     od = ImageDraw.Draw(overlay)
     red = (220, 30, 30)
 
-    for g in groups:
-        shape = guess_shape(shape_hint_text, len(g))
+    contexts = contexts or [shape_hint_text] * len(groups)
+    for g, ctx in zip(groups, contexts):
+        shape = guess_shape(ctx, len(g))
         xy = [px(p) for p in g]
         if shape == "polygon" and len(xy) >= 3:
             od.polygon(xy, fill=red + (70,))
@@ -3576,9 +3706,16 @@ def render_coords_map(groups, shape_hint_text=""):
 
 def coords_map_for_text(text, cache_name=None):
     """Путь к картинке-карте для текста или None. Готовые картинки кешируются."""
-    groups = coordinate_groups(text)
+    with_ctx = coordinate_groups_ctx(text)
+    groups = [g for g, _ in with_ctx]
     if not groups:
         return None
+    contexts = []
+    for g, ctx in with_ctx:
+        # если перед группой нет подсказки, смотрим на весь текст
+        if guess_shape(ctx, 3) == "polygon" and not re.search(r"\b(area|bounded|polygon|zone)\b", ctx.lower()):
+            ctx = ctx if len(with_ctx) > 1 else text
+        contexts.append(ctx)
 
     import hashlib
     digest = hashlib.sha1(
@@ -3589,7 +3726,7 @@ def coords_map_for_text(text, cache_name=None):
     if os.path.exists(path):
         return path
 
-    res = render_coords_map(groups, text)
+    res = render_coords_map(groups, text, contexts)
     if not res:
         return None
     data, tiles_ok = res
@@ -3822,6 +3959,7 @@ def main():
         ("alerts_on", cmd_alerts_on),
         ("alerts_off", cmd_alerts_off),
         ("myid", cmd_myid),
+        ("reparse", cmd_reparse),
     ]
 
     for name, func in commands:
@@ -3840,6 +3978,11 @@ def main():
             run_async=True
         )
     )
+
+    try:
+        migrate_docx_text_order()
+    except Exception as e:
+        print("migration error:", e)
 
     # фоновая проверка почты Raspan
     updater.job_queue.run_repeating(
