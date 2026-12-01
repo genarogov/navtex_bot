@@ -578,14 +578,16 @@ def replace_coordinates(text, pattern, parser):
 
 
 def add_mmsi_links(text):
+    # MMSI 123456789 / MMSI: 123456789 / MMSI | 123456789 (таблица) / MMSI No. 123 456 789
     pattern = re.compile(
-        r'(?P<prefix>\bMMSI\b\s*[:#=\-]?\s*)(?P<mmsi>\d{9})\b',
+        r'(?P<prefix>\bMMSI\b(?:\s*(?:No\.?|number|nr\.?))?[\s:#=\-|.()]*)'
+        r'(?P<mmsi>\d{3}[ ]?\d{3}[ ]?\d{3})(?!\d)',
         re.I
     )
 
     def repl(m):
         prefix = m.group("prefix")
-        mmsi = m.group("mmsi")
+        mmsi = re.sub(r"\D", "", m.group("mmsi"))
         url = f"https://www.marinetraffic.com/en/ais/details/ships/mmsi:{mmsi}"
         return f'{prefix}<a href="{url}">{mmsi}</a>'
 
